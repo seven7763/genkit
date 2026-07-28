@@ -15,8 +15,8 @@
 package ai
 
 import (
-	"github.com/firebase/genkit/go/core"
 	"github.com/firebase/genkit/go/core/api"
+	"github.com/firebase/genkit/go/core/status"
 )
 
 const (
@@ -105,7 +105,7 @@ func resolveFormat(reg api.Registry, schema map[string]any, format string) (Form
 	if f, ok := formatter.(Formatter); ok {
 		return f, nil
 	}
-	return nil, core.NewError(core.INVALID_ARGUMENT, "output format %q is invalid", format)
+	return nil, status.Errorf(status.ErrInvalidArgument, "output format %q is invalid", format)
 }
 
 // injectInstructions looks through the messages and injects formatting directives

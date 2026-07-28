@@ -19,7 +19,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/firebase/genkit/go/core"
+	"github.com/firebase/genkit/go/core/status"
 	"github.com/firebase/genkit/go/internal/base"
 )
 
@@ -33,7 +33,7 @@ func (j jsonlFormatter) Name() string {
 // Handler returns a new formatter handler for the given schema.
 func (j jsonlFormatter) Handler(schema map[string]any) (FormatHandler, error) {
 	if schema == nil || !base.ValidateIsJSONArray(schema) {
-		return nil, core.NewError(core.INVALID_ARGUMENT, "schema must be an array of objects for JSONL format")
+		return nil, status.Errorf(status.ErrInvalidArgument, "schema must be an array of objects for JSONL format")
 	}
 
 	jsonBytes, err := json.Marshal(schema["items"])
