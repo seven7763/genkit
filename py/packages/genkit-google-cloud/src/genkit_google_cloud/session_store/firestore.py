@@ -21,8 +21,11 @@ from typing import Any, Generic, TypeVar
 from google.cloud import firestore
 from google.cloud.firestore import AsyncClient
 
+from pydantic import BaseModel
+from typing_extensions import TypeVar as TypeVarExt
+
 from genkit._ai._agents._session import SessionStore, SnapshotSubscriber
-from genkit._ai._agents._session_stores import (
+from genkit._ai._agents._session_stores._util import (
     SaveFn,
     Subs,
     apply_save,
@@ -35,7 +38,7 @@ from genkit._ai._agents._session_stores import (
 from genkit._core._error import GenkitError
 from genkit._core._typing import SessionSnapshot, SnapshotStatus
 
-StateT = TypeVar('StateT')
+StateT = TypeVarExt('StateT', bound=BaseModel, default=Any)
 
 DEFAULT_COLLECTION = 'genkit-sessions'
 DEFAULT_PREFIX = 'global'
@@ -171,10 +174,10 @@ class FirestoreSessionStore(SessionStore[StateT], SnapshotSubscriber, Generic[St
             payload['currentSnapshotId'] = next(iter(leaves.keys()))
         await self.pointer_ref(session_id).set(payload)
 
-    async def save_snapshot(self, snapshot_id: str | None, fn: SaveFn) -> SessionSnapshot | None:
+    async def save_snapshot(self, snapshot_id: str, fn: SaveFn) -> SessionSnapshot | None:
         """Save or update a session snapshot in Firestore."""
         async with self.lock:
-            existing = await self.read_snapshot(snapshot_id) if snapshot_id is not None else None
+            existing = await self.read_snapshot(snapshot_id)
             next_snapshot = apply_save(existing=existing, snapshot_id=snapshot_id, fn=fn)
             if next_snapshot is None:
                 return None
@@ -188,7 +191,7 @@ class FirestoreSessionStore(SessionStore[StateT], SnapshotSubscriber, Generic[St
                 )
 
             await self.write_snapshot(next_snapshot)
-            parent_id = snapshot_id if snapshot_id is not None else getattr(next_snapshot, 'parent_id', None)
+            parent_id = getattr(next_snapshot, 'parent_id', None)
             await self.maybe_update_pointer(
                 session_id,
                 sid,

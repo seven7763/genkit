@@ -63,7 +63,7 @@ async def test_firestore_session_store_save_and_get() -> None:
             created_at='2026-07-03T00:00:01Z',
         )
 
-    saved = await store.save_snapshot(None, save_fn)
+    saved = await store.save_snapshot('snap-789', save_fn)
     assert saved is not None
     assert saved.session_id == 'sess-456'
     assert isinstance(saved.snapshot_id, str)
@@ -192,7 +192,7 @@ async def test_firestore_session_store_update_existing_pointer() -> None:
             created_at='2026-07-03T00:00:01Z',
         )
 
-    saved = await store.save_snapshot(None, save_fn)
+    saved = await store.save_snapshot('snap-789', save_fn)
     assert saved is not None
     assert isinstance(saved.snapshot_id, str)
     mock_transaction.update.assert_called_once()
