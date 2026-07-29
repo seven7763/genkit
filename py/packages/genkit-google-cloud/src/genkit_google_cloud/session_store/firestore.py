@@ -16,11 +16,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic
 
 from google.cloud import firestore
 from google.cloud.firestore import AsyncClient
-
 from pydantic import BaseModel
 from typing_extensions import TypeVar as TypeVarExt
 
@@ -49,11 +48,6 @@ TERMINAL_STATUSES = frozenset({
     SnapshotStatus.ABORTED,
     SnapshotStatus.EXPIRED,
 })
-
-
-def copy_snapshot(snapshot: SessionSnapshot | None) -> SessionSnapshot | None:
-    """Return a deep copy of the session snapshot if present."""
-    return snapshot.model_copy(deep=True) if snapshot is not None else None
 
 
 def status_from_doc(doc_snapshot: Any) -> SnapshotStatus | None:  # noqa: ANN401
@@ -121,7 +115,7 @@ class FirestoreSessionStore(SessionStore[StateT], SnapshotSubscriber, Generic[St
         """Retrieve a session snapshot by snapshot ID or session ID."""
         require_one_selector(snapshot_id=snapshot_id, session_id=session_id)
         if snapshot_id is not None:
-            return copy_snapshot(await self.read_snapshot(snapshot_id))
+            return await self.read_snapshot(snapshot_id)
 
         assert session_id is not None
         doc = await self.pointer_ref(session_id).get()
@@ -144,17 +138,19 @@ class FirestoreSessionStore(SessionStore[StateT], SnapshotSubscriber, Generic[St
                         leaves_dict.items(),
                         key=lambda kv: (str(kv[1]), str(kv[0])),
                     )[0]
-                    return copy_snapshot(await self.read_snapshot(newest_id))
+                    snapshot = await self.read_snapshot(newest_id)
+                    if snapshot is not None:
+                        return snapshot
 
             current_id = pointer.get('currentSnapshotId')
             if isinstance(current_id, str):
-                return copy_snapshot(await self.read_snapshot(current_id))
+                snapshot = await self.read_snapshot(current_id)
+                if snapshot is not None:
+                    return snapshot
 
         owned = await self.list_session_snapshots(session_id)
         await self._repair_pointer(session_id, owned)
-        return copy_snapshot(
-            select_leaf(snapshots=owned, session_id=session_id, reject_ambiguous=self.reject_ambiguous)
-        )
+        return select_leaf(snapshots=owned, session_id=session_id, reject_ambiguous=self.reject_ambiguous)
 
     async def _repair_pointer(self, session_id: str, owned: list[SessionSnapshot]) -> None:
         """Reconstruct and write pointer document for an unpointed or corrupted session."""

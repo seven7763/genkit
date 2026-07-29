@@ -346,3 +346,64 @@ async def test_firestore_session_store_repair_pointer_on_read() -> None:
     assert set_payload['isAmbiguous'] is False
     assert set_payload['currentSnapshotId'] == 'snap-2'
     assert set_payload['leaves'] == {'snap-2': '2026-07-03T00:00:02Z'}
+
+
+@pytest.mark.asyncio
+async def test_firestore_session_store_self_healing_on_deleted_snapshot() -> None:
+    """Test that get_snapshot falls back to repairing pointer when the pointed snapshot document is missing."""
+    mock_client = MagicMock()
+
+    pointer_doc_ref = MagicMock()
+    pointer_snapshot = MagicMock()
+    pointer_snapshot.exists = True
+    pointer_snapshot.to_dict.return_value = {
+        'currentSnapshotId': 'snap-deleted',
+    }
+    pointer_doc_ref.get = AsyncMock(return_value=pointer_snapshot)
+    pointer_doc_ref.set = AsyncMock()
+
+    missing_snap_ref = MagicMock()
+    missing_snap_snapshot = MagicMock()
+    missing_snap_snapshot.exists = False
+    missing_snap_ref.get = AsyncMock(return_value=missing_snap_snapshot)
+
+    live_snap_doc = MagicMock()
+    live_snap_doc.to_dict.return_value = {
+        'snapshotId': 'snap-live',
+        'sessionId': 'sess-deleted-pointer',
+        'createdAt': '2026-07-03T00:00:01Z',
+    }
+
+    snapshots_stream = MagicMock()
+
+    async def mock_stream() -> Any:  # noqa: ANN401
+        yield live_snap_doc
+
+    snapshots_stream.stream = MagicMock(return_value=mock_stream())
+
+    snap_col = MagicMock()
+    snap_doc_ref = MagicMock()
+    snap_col.document.return_value = snap_doc_ref
+    snap_doc_ref.collection.return_value = snap_col
+    snap_doc_ref.get = AsyncMock(return_value=missing_snap_snapshot)
+    snap_col.where.return_value = snapshots_stream
+
+    pointer_col = MagicMock()
+    pointer_doc_ref = MagicMock()
+    pointer_col.document.return_value = pointer_doc_ref
+    pointer_doc_ref.collection.return_value = pointer_col
+    pointer_doc_ref.get = AsyncMock(return_value=pointer_snapshot)
+    pointer_doc_ref.set = AsyncMock()
+
+    def collection_side_effect(col_name: str) -> Any:  # noqa: ANN401
+        if 'pointer' in col_name:
+            return pointer_col
+        return snap_col
+
+    mock_client.collection.side_effect = collection_side_effect
+
+    store = FirestoreSessionStore(client=mock_client)
+    resolved = await store.get_snapshot(session_id='sess-deleted-pointer')
+    assert resolved is not None
+    assert resolved.snapshot_id == 'snap-live'
+    pointer_doc_ref.set.assert_called_once()
