@@ -25,11 +25,99 @@ import (
 	"github.com/firebase/genkit/go/core"
 )
 
-// PromptFn is a function that generates a prompt.
+// PromptFn is a function that generates a prompt from a prompt's input.
+//
+// The input argument is untyped. Prefer passing a function with a concrete
+// input type to [WithPromptFn] or [WithSystemFn], which coerces the input for
+// you and works on every invocation path.
 type PromptFn = func(context.Context, any) (string, error)
 
-// MessagesFn is a function that generates messages.
+// MessagesFn is a function that generates messages from a prompt's input.
+//
+// The input argument is untyped. Prefer passing a function with a concrete
+// input type to [WithMessagesFn], which coerces the input for you and works on
+// every invocation path.
 type MessagesFn = func(context.Context, any) ([]*Message, error)
+
+// PartsFn is a function that generates message content from a prompt's input.
+//
+// The input argument is untyped. Prefer passing a function with a concrete
+// input type to [WithPromptPartsFn] or [WithSystemPartsFn], which coerces the
+// input for you and works on every invocation path.
+type PartsFn = func(context.Context, any) ([]*Part, error)
+
+// DocsFn is a function that generates context documents from a prompt's input.
+//
+// The input argument is untyped. Prefer passing a function with a concrete
+// input type to [WithDocsFn], which coerces the input for you and works on
+// every invocation path.
+type DocsFn = func(context.Context, any) ([]*Document, error)
+
+// coerceInput converts a prompt's raw input value into the concrete type a
+// user-supplied content function expects.
+//
+// The raw value's Go type depends on how the prompt was invoked: an in-process
+// call with [WithInput] passes the value through as-is, while the reflection
+// API (Dev UI, flows over HTTP) and the default input recorded by
+// [WithInputType] both arrive as map[string]any. Coercing here means content
+// functions see the same type regardless of the caller.
+//
+// A nil raw value yields the zero value of In, which is what [Generate] passes
+// since it has no prompt input at all.
+func coerceInput[In any](raw any) (In, error) {
+	var zero In
+	if raw == nil {
+		return zero, nil
+	}
+	// Covers both an exact type match and In being an interface type such as
+	// any, in which case the value is handed over untouched.
+	if in, ok := raw.(In); ok {
+		return in, nil
+	}
+
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return zero, fmt.Errorf("cannot convert prompt input of type %T for content function: %w", raw, err)
+	}
+	var in In
+	if err := json.Unmarshal(data, &in); err != nil {
+		return zero, fmt.Errorf("cannot convert prompt input of type %T to %T for content function: %w", raw, zero, err)
+	}
+	return in, nil
+}
+
+// coerceFn adapts a typed content function to the untyped signature the
+// option structs store, coercing the raw input to In on each call. Every
+// content-function option funnels through this so the coercion contract has
+// exactly one implementation.
+func coerceFn[In, Out any](fn func(context.Context, In) (Out, error)) func(context.Context, any) (Out, error) {
+	return func(ctx context.Context, raw any) (Out, error) {
+		in, err := coerceInput[In](raw)
+		if err != nil {
+			var zero Out
+			return zero, err
+		}
+		return fn(ctx, in)
+	}
+}
+
+// textPartsFn adapts a string-returning content function to a [PartsFn].
+// An empty string yields no parts, so the renderers emit no message: a
+// function that returns "" means "no content this time", matching how empty
+// template text behaves.
+func textPartsFn[In any](fn func(context.Context, In) (string, error)) PartsFn {
+	coerced := coerceFn(fn)
+	return func(ctx context.Context, raw any) ([]*Part, error) {
+		text, err := coerced(ctx, raw)
+		if err != nil {
+			return nil, err
+		}
+		if text == "" {
+			return nil, nil
+		}
+		return []*Part{NewTextPart(text)}, nil
+	}
+}
 
 // configOptions holds configuration options.
 type configOptions struct {
@@ -103,7 +191,8 @@ func WithConfig(config any) ConfigOption {
 type commonGenOptions struct {
 	configOptions
 	Model              ModelArg          // Model to use.
-	MessagesFn         MessagesFn        // Function to generate messages.
+	Messages           []*Message        // Static messages. Used verbatim.
+	MessagesFn         MessagesFn        // Function to generate messages. Its result is used verbatim.
 	Tools              []ToolRef         // References to tools to use.
 	Resources          []Resource        // Resources to be temporarily available during generation.
 	ToolChoice         ToolChoice        // Whether tool calls are required, disabled, or optional.
@@ -126,10 +215,11 @@ func (o *commonGenOptions) applyCommonGen(opts *commonGenOptions) error {
 		return err
 	}
 
-	if o.MessagesFn != nil {
-		if opts.MessagesFn != nil {
+	if o.Messages != nil || o.MessagesFn != nil {
+		if opts.Messages != nil || opts.MessagesFn != nil {
 			return errors.New("cannot set messages more than once (either WithMessages or WithMessagesFn)")
 		}
+		opts.Messages = o.Messages
 		opts.MessagesFn = o.MessagesFn
 	}
 
@@ -209,18 +299,40 @@ func (o *commonGenOptions) applyGenerate(genOpts *generateOptions) error {
 
 // WithMessages sets the messages.
 // These messages will be sandwiched between the system and user prompts.
+//
+// Message text is used verbatim and is never rendered as a dotprompt template,
+// so history containing literal braces, such as a user asking about {{#if}},
+// passes through untouched. To build message text from a prompt's input, either
+// interpolate it before calling this or use [WithMessagesFn], which receives
+// the typed input. A prompt whose few-shot examples need the input rendered by
+// dotprompt belongs in a .prompt file, where {{role}} blocks express a
+// multi-turn template directly.
 func WithMessages(messages ...*Message) CommonGenOption {
-	return &commonGenOptions{
-		MessagesFn: func(ctx context.Context, _ any) ([]*Message, error) {
-			return messages, nil
-		},
+	if messages == nil {
+		// Normalize so that an explicit empty WithMessages() still counts as
+		// set, keeping the double-set conflict detection reliable.
+		messages = []*Message{}
 	}
+	return &commonGenOptions{Messages: messages}
 }
 
 // WithMessagesFn sets the request messages to the result of the function.
 // These messages will be sandwiched between the system and user messages.
-func WithMessagesFn(fn MessagesFn) CommonGenOption {
-	return &commonGenOptions{MessagesFn: fn}
+//
+// The function receives the prompt's input coerced to In, so In may be the
+// struct or map type passed to [WithInputType]. Input arrives as the zero value
+// of In when there is none, which is always the case for [Generate].
+//
+// The returned messages are used verbatim, as with [WithMessages], so message
+// text may safely contain user content and literal braces.
+//
+// The returned messages are the whole middle of the conversation, so messages
+// supplied at execution time are not appended on top of them. They are
+// available to the function instead via [HistoryFromContext], which lets it
+// decide how to weave them in. Static [WithMessages] keeps the simpler
+// behavior of having the caller's history spliced in automatically.
+func WithMessagesFn[In any](fn func(context.Context, In) ([]*Message, error)) CommonGenOption {
+	return &commonGenOptions{MessagesFn: coerceFn(fn)}
 }
 
 // WithTools sets the tools to use for the generate request.
@@ -373,6 +485,7 @@ type promptOptions struct {
 	promptingOptions
 	inputOptions
 	outputOptions
+	documentOptions
 	Description string         // Description of the prompt.
 	Metadata    map[string]any // Arbitrary metadata.
 }
@@ -398,6 +511,10 @@ func (o *promptOptions) applyPrompt(opts *promptOptions) error {
 	}
 
 	if err := o.outputOptions.applyPrompt(opts); err != nil {
+		return err
+	}
+
+	if err := o.documentOptions.applyPrompt(opts); err != nil {
 		return err
 	}
 
@@ -429,9 +546,16 @@ func WithMetadata(metadata map[string]any) PromptOption {
 }
 
 // promptingOptions are options for the system and user prompts of a prompt or generate request.
+//
+// Each slot holds either template text or a content function, never both. Text
+// is rendered as a dotprompt template against the prompt's input; a function's
+// result is used verbatim, matching the JS SDK where only the string form of
+// system/prompt is compiled.
 type promptingOptions struct {
-	SystemFn PromptFn // Function to generate the system prompt.
-	PromptFn PromptFn // Function to generate the user prompt.
+	SystemText *string // Template text for the system prompt.
+	SystemFn   PartsFn // Function returning system prompt content.
+	PromptText *string // Template text for the user prompt.
+	PromptFn   PartsFn // Function returning user prompt content.
 }
 
 // PromptingOption is an option for the system and user prompts of a prompt or generate request.
@@ -444,17 +568,19 @@ type PromptingOption interface {
 
 // applyPrompting applies the option to the prompting options.
 func (o *promptingOptions) applyPrompting(opts *promptingOptions) error {
-	if o.SystemFn != nil {
-		if opts.SystemFn != nil {
-			return errors.New("cannot set system text more than once (either WithSystem or WithSystemFn)")
+	if o.SystemText != nil || o.SystemFn != nil {
+		if opts.SystemText != nil || opts.SystemFn != nil {
+			return errors.New("cannot set system text more than once (either WithSystem, WithSystemFn, or WithSystemPartsFn)")
 		}
+		opts.SystemText = o.SystemText
 		opts.SystemFn = o.SystemFn
 	}
 
-	if o.PromptFn != nil {
-		if opts.PromptFn != nil {
-			return errors.New("cannot set prompt text more than once (either WithPrompt or WithPromptFn)")
+	if o.PromptText != nil || o.PromptFn != nil {
+		if opts.PromptText != nil || opts.PromptFn != nil {
+			return errors.New("cannot set prompt text more than once (either WithPrompt, WithPromptFn, or WithPromptPartsFn)")
 		}
+		opts.PromptText = o.PromptText
 		opts.PromptFn = o.PromptFn
 	}
 
@@ -473,38 +599,79 @@ func (o *promptingOptions) applyGenerate(opts *generateOptions) error {
 
 // WithSystem sets the system prompt message.
 // The system prompt is always the first message in the list.
+//
+// When used with [DefinePrompt], the text is rendered as a dotprompt template
+// against the prompt's input, so it may reference input fields such as
+// {{name}}. args, if given, are applied with [fmt.Sprintf] first.
 func WithSystem(text string, args ...any) PromptingOption {
-	return &promptingOptions{
-		SystemFn: func(ctx context.Context, _ any) (string, error) {
-			// Avoids a compile-time warning about non-constant text.
-			t := text
-			return fmt.Sprintf(t, args...), nil
-		},
+	if len(args) > 0 {
+		// Assigning avoids a compile-time warning about non-constant text.
+		t := text
+		text = fmt.Sprintf(t, args...)
 	}
+	return &promptingOptions{SystemText: &text}
 }
 
 // WithSystemFn sets the function that generates the system prompt message.
 // The system prompt is always the first message in the list.
-func WithSystemFn(fn PromptFn) PromptingOption {
-	return &promptingOptions{SystemFn: fn}
+//
+// The function receives the prompt's input coerced to In, so In may be the
+// struct or map type passed to [WithInputType]. Input arrives as the zero value
+// of In when there is none, which is always the case for [Generate].
+//
+// The returned string is used verbatim; unlike [WithSystem] it is not rendered
+// as a dotprompt template, so it may safely contain user content and literal
+// braces. Use [WithSystemPartsFn] to return non-text content.
+func WithSystemFn[In any](fn func(context.Context, In) (string, error)) PromptingOption {
+	return &promptingOptions{SystemFn: textPartsFn(fn)}
+}
+
+// WithSystemPartsFn sets the function that generates the content of the system
+// prompt message. The system prompt is always the first message in the list.
+//
+// It is the multi-part form of [WithSystemFn], for system instructions that mix
+// text with media or other non-text parts. The returned parts are used
+// verbatim.
+func WithSystemPartsFn[In any](fn func(context.Context, In) ([]*Part, error)) PromptingOption {
+	return &promptingOptions{SystemFn: coerceFn(fn)}
 }
 
 // WithPrompt sets the user prompt message.
 // The user prompt is always the last message in the list.
+//
+// When used with [DefinePrompt], the text is rendered as a dotprompt template
+// against the prompt's input, so it may reference input fields such as
+// {{name}}. args, if given, are applied with [fmt.Sprintf] first.
 func WithPrompt(text string, args ...any) PromptingOption {
-	return &promptingOptions{
-		PromptFn: func(ctx context.Context, _ any) (string, error) {
-			// Avoids a compile-time warning about non-constant text.
-			t := text
-			return fmt.Sprintf(t, args...), nil
-		},
+	if len(args) > 0 {
+		// Assigning avoids a compile-time warning about non-constant text.
+		t := text
+		text = fmt.Sprintf(t, args...)
 	}
+	return &promptingOptions{PromptText: &text}
 }
 
 // WithPromptFn sets the function that generates the user prompt message.
 // The user prompt is always the last message in the list.
-func WithPromptFn(fn PromptFn) PromptingOption {
-	return &promptingOptions{PromptFn: fn}
+//
+// The function receives the prompt's input coerced to In, so In may be the
+// struct or map type passed to [WithInputType]. Input arrives as the zero value
+// of In when there is none, which is always the case for [Generate].
+//
+// The returned string is used verbatim; unlike [WithPrompt] it is not rendered
+// as a dotprompt template, so it may safely contain user content and literal
+// braces. Use [WithPromptPartsFn] to return non-text content.
+func WithPromptFn[In any](fn func(context.Context, In) (string, error)) PromptingOption {
+	return &promptingOptions{PromptFn: textPartsFn(fn)}
+}
+
+// WithPromptPartsFn sets the function that generates the content of the user
+// prompt message. The user prompt is always the last message in the list.
+//
+// It is the multi-part form of [WithPromptFn], for prompts that mix text with
+// media or other non-text parts. The returned parts are used verbatim.
+func WithPromptPartsFn[In any](fn func(context.Context, In) ([]*Part, error)) PromptingOption {
+	return &promptingOptions{PromptFn: coerceFn(fn)}
 }
 
 // outputOptions are options for the output of a prompt or generate request.
@@ -671,12 +838,14 @@ func WithStreaming(callback ModelStreamCallback) ExecutionOption {
 // documentOptions are options for providing context documents to a prompt or generate request or as input to an embedder.
 type documentOptions struct {
 	Documents []*Document // Docs to pass as context or input.
+	DocsFn    DocsFn      // Function to generate docs from a prompt's input.
 }
 
 // DocumentOption is an option for providing context or input documents.
-// It applies only to [Generate] and [prompt.Execute].
+// It applies only to [DefinePrompt], [Generate] and [prompt.Execute].
 type DocumentOption interface {
 	applyDocument(*documentOptions) error
+	applyPrompt(*promptOptions) error
 	applyGenerate(*generateOptions) error
 	applyPromptExecute(*promptExecutionOptions) error
 	applyEmbedder(*embedderOptions) error
@@ -685,14 +854,20 @@ type DocumentOption interface {
 
 // applyDocument applies the option to the context options.
 func (o *documentOptions) applyDocument(docOpts *documentOptions) error {
-	if o.Documents != nil {
-		if docOpts.Documents != nil {
-			return errors.New("cannot set documents more than once (WithDocs)")
+	if o.Documents != nil || o.DocsFn != nil {
+		if docOpts.Documents != nil || docOpts.DocsFn != nil {
+			return errors.New("cannot set documents more than once (either WithDocs, WithTextDocs, or WithDocsFn)")
 		}
 		docOpts.Documents = o.Documents
+		docOpts.DocsFn = o.DocsFn
 	}
 
 	return nil
+}
+
+// applyPrompt applies the option to the prompt options.
+func (o *documentOptions) applyPrompt(pOpts *promptOptions) error {
+	return o.applyDocument(&pOpts.documentOptions)
 }
 
 // applyGenerate applies the option to the generate options.
@@ -727,6 +902,18 @@ func WithTextDocs(text ...string) DocumentOption {
 // WithDocs sets the documents to be used as context for generation or as input to an embedder.
 func WithDocs(docs ...*Document) DocumentOption {
 	return &documentOptions{Documents: docs}
+}
+
+// WithDocsFn sets the function that selects the context documents for a prompt.
+// It applies only to [DefinePrompt], since it is the only place where the
+// documents are not yet known when the option is constructed.
+//
+// The function receives the prompt's input coerced to In, so In may be the
+// struct or map type passed to [WithInputType]. This is the hook for retrieval
+// that depends on the input, such as running a query against a retriever
+// derived from the input fields.
+func WithDocsFn[In any](fn func(context.Context, In) ([]*Document, error)) PromptOption {
+	return &promptOptions{documentOptions: documentOptions{DocsFn: coerceFn(fn)}}
 }
 
 // evaluatorOptions are options for providing a dataset to evaluate.
