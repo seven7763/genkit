@@ -179,6 +179,10 @@ func DefineRecipe(g *genkit.Genkit) {
 				ai.WithSystem("You are an experienced chef. Come up with easy, creative recipes."),
 				// Here we are passing WithPromptFn() since our prompt takes some string manipulation to build.
 				// Alternatively, we could pass WithPrompt() with the complete prompt string.
+				// The input argument is ignored because Generate has no prompt
+				// input of its own; the flow's input is captured by the closure.
+				// A registered prompt would declare its input type here instead,
+				// as in the prompts sample.
 				ai.WithPromptFn(func(ctx context.Context, _ any) (string, error) {
 					prompt := fmt.Sprintf(
 						"Create a %s %s recipe for %d people that takes under %d minutes to prepare.",

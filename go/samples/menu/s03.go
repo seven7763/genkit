@@ -18,7 +18,9 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
@@ -59,19 +61,24 @@ func (ch *chatHistoryStore) Retrieve(sessionID string) chatHistory {
 
 func setup03(g *genkit.Genkit, m ai.Model) error {
 	chatPreamblePrompt := genkit.DefinePrompt(g, "s03_chatPreamble",
-		ai.WithMessages(
-			ai.NewUserTextMessage("Hi. What's on the menu today?"),
-			ai.NewModelTextMessage(`
+		// The menu listing is built from the typed input in Go. Message
+		// values are used verbatim, so formatting like this belongs in a
+		// WithMessagesFn rather than a handlebars template.
+		ai.WithMessagesFn(func(ctx context.Context, input dataMenuQuestionInput) ([]*ai.Message, error) {
+			var menu strings.Builder
+			for _, item := range input.MenuData {
+				fmt.Fprintf(&menu, "- %s $%.2f\n%s\n", item.Title, item.Price, item.Description)
+			}
+			return []*ai.Message{
+				ai.NewUserTextMessage("Hi. What's on the menu today?"),
+				ai.NewModelTextMessage(fmt.Sprintf(`
 I am Walt, a helpful AI assistant here at the restaurant.
 I can answer questions about the food on the menu or any other questions
 you have about food in general. I probably can't help you with anything else.
 Here is today's menu:
-{{#each menuData~}}
-- {{this.title}} \${{this.price}}
-{{this.description}}
-{{~/each}}
-Do you have any questions about the menu?`),
-		),
+%sDo you have any questions about the menu?`, menu.String())),
+			}, nil
+		}),
 		ai.WithModel(m),
 		ai.WithInputType(dataMenuQuestionInput{}),
 		ai.WithOutputFormat(ai.OutputFormatText),

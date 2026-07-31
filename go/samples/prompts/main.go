@@ -307,15 +307,18 @@ func PromptWithFunctions(ctx context.Context, g *genkit.Genkit) {
 		Theme    string
 	}
 
-	// Define prompt with system and prompt functions.
+	// Define prompt with system and prompt functions. Declaring the input type
+	// on the function is all it takes: Genkit converts whatever the caller
+	// passed, so the same function works for an in-process call, a default
+	// input, and a run from the Dev UI.
 	helloPrompt := genkit.DefinePrompt(
 		g, "PromptWithFunctions",
 		ai.WithInputType(HelloPromptInput{Theme: "pirate"}),
-		ai.WithSystemFn(func(ctx context.Context, input any) (string, error) {
-			return fmt.Sprintf("You are a helpful AI assistant named Walt. Talk in the style of: %s", input.(HelloPromptInput).Theme), nil
+		ai.WithSystemFn(func(ctx context.Context, input HelloPromptInput) (string, error) {
+			return fmt.Sprintf("You are a helpful AI assistant named Walt. Talk in the style of: %s", input.Theme), nil
 		}),
-		ai.WithPromptFn(func(ctx context.Context, input any) (string, error) {
-			return fmt.Sprintf("Hello, my name is %s", input.(HelloPromptInput).UserName), nil
+		ai.WithPromptFn(func(ctx context.Context, input HelloPromptInput) (string, error) {
+			return fmt.Sprintf("Hello, my name is %s", input.UserName), nil
 		}),
 	)
 

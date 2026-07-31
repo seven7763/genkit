@@ -829,12 +829,23 @@ func LookupMiddleware(g *Genkit, name string) *ai.MiddlewareDesc {
 //   - [ai.WithConfig]: Set generation parameters (temperature, max tokens, etc.)
 //
 // Prompt Content:
+//
+// Only [ai.WithSystem] and [ai.WithPrompt] take dotprompt templates, rendered
+// against the prompt's input. Everything else here is content the caller
+// already produced and is used verbatim, so it may hold user data and literal
+// braces without being reinterpreted as a template.
 //   - [ai.WithPrompt]: Set the user prompt template (supports {{variable}} syntax)
-//   - [ai.WithPromptFn]: Set a function that generates the user prompt dynamically
+//   - [ai.WithPromptFn]: Set a function that generates the user prompt from the input
+//   - [ai.WithPromptPartsFn]: As above, returning multi-part content such as media
 //   - [ai.WithSystem]: Set system instructions template
-//   - [ai.WithSystemFn]: Set a function that generates system instructions dynamically
+//   - [ai.WithSystemFn]: Set a function that generates system instructions from the input
+//   - [ai.WithSystemPartsFn]: As above, returning multi-part content such as media
 //   - [ai.WithMessages]: Provide static conversation history
 //   - [ai.WithMessagesFn]: Provide a function that generates conversation history
+//
+// Context Documents:
+//   - [ai.WithDocs]: Attach a fixed set of context documents
+//   - [ai.WithDocsFn]: Select context documents from the input, e.g. via a retriever
 //
 // Input Schema:
 //   - [ai.WithInputType]: Set input schema from a Go type (provides default values)
@@ -1040,10 +1051,16 @@ func GenerateWithRequest(ctx context.Context, g *Genkit, actionOpts *ai.Generate
 //   - [ai.WithConfig]: Set generation parameters (temperature, max tokens, etc.)
 //
 // Prompting:
+//
+// Nothing here is templated: Generate has no prompt input to render against, so
+// content functions receive the zero value of their input type. Use
+// [DefinePrompt] for templates and input-driven content.
 //   - [ai.WithPrompt]: Set the user prompt (supports format strings)
 //   - [ai.WithPromptFn]: Set a function that generates the user prompt dynamically
+//   - [ai.WithPromptPartsFn]: As above, returning multi-part content such as media
 //   - [ai.WithSystem]: Set system instructions
 //   - [ai.WithSystemFn]: Set a function that generates system instructions dynamically
+//   - [ai.WithSystemPartsFn]: As above, returning multi-part content such as media
 //   - [ai.WithMessages]: Provide conversation history
 //   - [ai.WithMessagesFn]: Provide a function that generates conversation history
 //
