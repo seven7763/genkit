@@ -25,6 +25,9 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 )
 
+// ptr returns a pointer to v, for building expected option values.
+func ptr[T any](v T) *T { return &v }
+
 func TestCommonOptions(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -400,6 +403,7 @@ func TestGenerateOptionsComplete(t *testing.T) {
 				Config: &GenerationCommonConfig{Temperature: 0.7},
 			},
 			Model:              model,
+			Messages:           []*Message{NewUserTextMessage("message")},
 			Tools:              []ToolRef{tool},
 			ToolChoice:         ToolChoiceAuto,
 			MaxTurns:           3,
@@ -407,8 +411,8 @@ func TestGenerateOptionsComplete(t *testing.T) {
 			Middleware:         []ModelMiddleware{mw},
 		},
 		promptingOptions: promptingOptions{
-			SystemFn: opts.SystemFn,
-			PromptFn: opts.PromptFn,
+			SystemText: ptr("system prompt"),
+			PromptText: ptr("user prompt"),
 		},
 		outputOptions: outputOptions{
 			OutputFormat: OutputFormatJSON,
@@ -431,23 +435,26 @@ func TestGenerateOptionsComplete(t *testing.T) {
 		cmpopts.IgnoreFields(commonGenOptions{}, "MessagesFn", "Middleware"),
 		cmpopts.IgnoreFields(promptingOptions{}, "SystemFn", "PromptFn"),
 		cmpopts.IgnoreFields(executionOptions{}, "Stream"),
+		cmpopts.IgnoreFields(documentOptions{}, "DocsFn"),
 		cmpopts.IgnoreUnexported(mockModel{}, mockTool{}),
 		cmp.AllowUnexported(generateOptions{}, commonGenOptions{}, promptingOptions{},
 			outputOptions{}, executionOptions{}, documentOptions{})); diff != "" {
 		t.Errorf("Options not applied correctly, diff (-want +got):\n%s", diff)
 	}
 
-	if opts.MessagesFn == nil {
-		t.Errorf("MessagesFn should not be nil")
+	// The value-taking options record values, not functions: the function
+	// slots stay free for WithMessagesFn, WithSystemFn and WithPromptFn.
+	if opts.MessagesFn != nil {
+		t.Errorf("MessagesFn should be nil when WithMessages is used")
+	}
+	if opts.SystemFn != nil {
+		t.Errorf("SystemFn should be nil when WithSystem is used")
+	}
+	if opts.PromptFn != nil {
+		t.Errorf("PromptFn should be nil when WithPrompt is used")
 	}
 	if len(opts.Middleware) == 0 {
 		t.Errorf("Middleware should not be empty")
-	}
-	if opts.SystemFn == nil {
-		t.Errorf("SystemFn should not be nil")
-	}
-	if opts.PromptFn == nil {
-		t.Errorf("PromptFn should not be nil")
 	}
 	if opts.Stream == nil {
 		t.Errorf("Stream should not be nil")
@@ -482,6 +489,7 @@ func TestPromptOptionsComplete(t *testing.T) {
 		WithOutputInstructions(""),
 		WithCustomConstrainedOutput(),
 		WithInputType(input),
+		WithDocs(DocumentFromText("doc", nil)),
 	}
 
 	for _, opt := range options {
@@ -497,6 +505,7 @@ func TestPromptOptionsComplete(t *testing.T) {
 				Config: &GenerationCommonConfig{Temperature: 0.7},
 			},
 			Model:              model,
+			Messages:           []*Message{NewUserTextMessage("message")},
 			Tools:              []ToolRef{tool},
 			ToolChoice:         ToolChoiceAuto,
 			MaxTurns:           3,
@@ -504,8 +513,8 @@ func TestPromptOptionsComplete(t *testing.T) {
 			Middleware:         []ModelMiddleware{mw},
 		},
 		promptingOptions: promptingOptions{
-			SystemFn: opts.SystemFn,
-			PromptFn: opts.PromptFn,
+			SystemText: ptr("system prompt"),
+			PromptText: ptr("user prompt"),
 		},
 		inputOptions: inputOptions{
 			InputSchema:  opts.InputSchema,
@@ -520,6 +529,9 @@ func TestPromptOptionsComplete(t *testing.T) {
 			}(),
 			CustomConstrained: true,
 		},
+		documentOptions: documentOptions{
+			Documents: []*Document{DocumentFromText("doc", nil)},
+		},
 		Description: "test description",
 		Metadata:    map[string]any{"key": "value"},
 	}
@@ -529,23 +541,24 @@ func TestPromptOptionsComplete(t *testing.T) {
 		cmpopts.IgnoreFields(promptingOptions{}, "SystemFn", "PromptFn"),
 		cmpopts.IgnoreFields(outputOptions{}, "OutputSchema"),
 		cmpopts.IgnoreFields(inputOptions{}, "InputSchema"),
+		cmpopts.IgnoreFields(documentOptions{}, "DocsFn"),
 		cmpopts.IgnoreUnexported(mockModel{}, mockTool{}),
 		cmp.AllowUnexported(promptOptions{}, commonGenOptions{}, promptingOptions{},
-			inputOptions{}, outputOptions{})); diff != "" {
+			inputOptions{}, outputOptions{}, documentOptions{})); diff != "" {
 		t.Errorf("Options not applied correctly, diff (-want +got):\n%s", diff)
 	}
 
-	if opts.MessagesFn == nil {
-		t.Errorf("MessagesFn should not be nil")
+	if opts.MessagesFn != nil {
+		t.Errorf("MessagesFn should be nil when WithMessages is used")
 	}
 	if len(opts.Middleware) == 0 {
 		t.Errorf("Middleware should not be empty")
 	}
-	if opts.SystemFn == nil {
-		t.Errorf("SystemFn should not be nil")
+	if opts.SystemFn != nil {
+		t.Errorf("SystemFn should be nil when WithSystem is used")
 	}
-	if opts.PromptFn == nil {
-		t.Errorf("PromptFn should not be nil")
+	if opts.PromptFn != nil {
+		t.Errorf("PromptFn should be nil when WithPrompt is used")
 	}
 	if opts.OutputSchema == nil {
 		t.Errorf("OutputSchema should not be nil")
@@ -592,6 +605,7 @@ func TestPromptExecuteOptionsComplete(t *testing.T) {
 				Config: &GenerationCommonConfig{Temperature: 0.7},
 			},
 			Model:              model,
+			Messages:           []*Message{NewUserTextMessage("message")},
 			Tools:              []ToolRef{tool},
 			ToolChoice:         ToolChoiceAuto,
 			MaxTurns:           3,
@@ -610,14 +624,15 @@ func TestPromptExecuteOptionsComplete(t *testing.T) {
 	if diff := cmp.Diff(expected, opts,
 		cmpopts.IgnoreFields(commonGenOptions{}, "MessagesFn", "Middleware"),
 		cmpopts.IgnoreFields(executionOptions{}, "Stream"),
+		cmpopts.IgnoreFields(documentOptions{}, "DocsFn"),
 		cmpopts.IgnoreUnexported(mockModel{}, mockTool{}),
 		cmp.AllowUnexported(promptExecutionOptions{}, commonGenOptions{},
-			executionOptions{})); diff != "" {
+			executionOptions{}, documentOptions{})); diff != "" {
 		t.Errorf("Options not applied correctly, diff (-want +got):\n%s", diff)
 	}
 
-	if opts.MessagesFn == nil {
-		t.Errorf("MessagesFn should not be nil")
+	if opts.MessagesFn != nil {
+		t.Errorf("MessagesFn should be nil when WithMessages is used")
 	}
 	if opts.Middleware == nil {
 		t.Errorf("Middleware should not be nil")
