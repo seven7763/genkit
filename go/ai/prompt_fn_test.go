@@ -1,0 +1,867 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package ai
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/firebase/genkit/go/core/api"
+	"github.com/firebase/genkit/go/internal/base"
+)
+
+type fnTestInput struct {
+	Name  string `json:"name"`
+	Theme string `json:"theme"`
+}
+
+// capturePrompt defines a prompt against a request-capturing model.
+func capturePrompt(t *testing.T, name string, opts ...PromptOption) (api.Registry, Prompt, *func() *ModelRequest) {
+	t.Helper()
+	r := newTestRegistry(t)
+	var captured *ModelRequest
+	m := defineFakeModel(t, r, fakeModelConfig{
+		name: "test/capture_" + name,
+		handler: func(ctx context.Context, req *ModelRequest, cb ModelStreamCallback) (*ModelResponse, error) {
+			captured = req
+			return &ModelResponse{Message: NewModelTextMessage("ok")}, nil
+		},
+	})
+	get := func() *ModelRequest { return captured }
+	p := DefinePrompt(r, name, append([]PromptOption{WithModel(m)}, opts...)...)
+	return r, p, &get
+}
+
+// TestContentFnInputTypeAcrossCallPaths covers the defect that made these
+// options unusable: the concrete type of the value handed to a content function
+// used to depend on how the prompt was invoked, so a function written against
+// the prompt's input type panicked from the Dev UI and from the default-input
+// path.
+func TestContentFnInputTypeAcrossCallPaths(t *testing.T) {
+	var seen []fnTestInput
+	r := newTestRegistry(t)
+	m := defineFakeModel(t, r, fakeModelConfig{name: "test/echoTyped"})
+
+	p := DefinePrompt(r, "typedInput",
+		WithModel(m),
+		WithInputType(fnTestInput{Theme: "pirate"}),
+		WithPromptFn(func(ctx context.Context, in fnTestInput) (string, error) {
+			seen = append(seen, in)
+			return "hi " + in.Name, nil
+		}),
+	)
+
+	t.Run("typed Go value", func(t *testing.T) {
+		seen = nil
+		if _, err := p.Execute(context.Background(), WithInput(fnTestInput{Name: "bob", Theme: "ninja"})); err != nil {
+			t.Fatal(err)
+		}
+		if want := (fnTestInput{Name: "bob", Theme: "ninja"}); seen[0] != want {
+			t.Errorf("input = %+v, want %+v", seen[0], want)
+		}
+	})
+
+	t.Run("default input from WithInputType", func(t *testing.T) {
+		seen = nil
+		if _, err := p.Execute(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if want := (fnTestInput{Theme: "pirate"}); seen[0] != want {
+			t.Errorf("input = %+v, want %+v", seen[0], want)
+		}
+	})
+
+	t.Run("map input", func(t *testing.T) {
+		seen = nil
+		if _, err := p.Execute(context.Background(), WithInput(map[string]any{"name": "carol", "theme": "noir"})); err != nil {
+			t.Fatal(err)
+		}
+		if want := (fnTestInput{Name: "carol", Theme: "noir"}); seen[0] != want {
+			t.Errorf("input = %+v, want %+v", seen[0], want)
+		}
+	})
+
+	t.Run("reflection API", func(t *testing.T) {
+		seen = nil
+		act := r.ResolveAction("/executable-prompt/typedInput")
+		if act == nil {
+			t.Fatal("prompt action not registered")
+		}
+		if _, err := act.RunJSON(context.Background(), json.RawMessage(`{"name":"dave","theme":"noir"}`), nil); err != nil {
+			t.Fatal(err)
+		}
+		if want := (fnTestInput{Name: "dave", Theme: "noir"}); seen[0] != want {
+			t.Errorf("input = %+v, want %+v", seen[0], want)
+		}
+	})
+
+	t.Run("Generate has no input and gets the zero value", func(t *testing.T) {
+		seen = nil
+		_, err := Generate(context.Background(), r,
+			WithModel(m),
+			WithPromptFn(func(ctx context.Context, in fnTestInput) (string, error) {
+				seen = append(seen, in)
+				return "hi", nil
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seen[0] != (fnTestInput{}) {
+			t.Errorf("input = %+v, want zero value", seen[0])
+		}
+	})
+}
+
+// TestUntypedContentFnStillCompiles pins the source compatibility of the
+// generic retrofit: functions written against the old untyped signature still
+// satisfy the options, with In inferred as any.
+func TestUntypedContentFnStillCompiles(t *testing.T) {
+	r := newTestRegistry(t)
+	m := defineFakeModel(t, r, fakeModelConfig{name: "test/echoUntyped"})
+
+	var systemFn PromptFn = func(ctx context.Context, input any) (string, error) {
+		return "system", nil
+	}
+	var messagesFn MessagesFn = func(ctx context.Context, input any) ([]*Message, error) {
+		return []*Message{NewModelTextMessage("history")}, nil
+	}
+
+	p := DefinePrompt(r, "untypedFns",
+		WithModel(m),
+		WithInputType(fnTestInput{}),
+		WithSystemFn(systemFn),
+		WithMessagesFn(messagesFn),
+		WithPromptFn(func(ctx context.Context, input any) (string, error) {
+			// The untyped path still receives the raw value as before.
+			if _, ok := input.(fnTestInput); !ok {
+				t.Errorf("input type = %T, want ai.fnTestInput", input)
+			}
+			return "prompt", nil
+		}),
+	)
+
+	if _, err := p.Execute(context.Background(), WithInput(fnTestInput{Name: "bob"})); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestContentFnResultIsNotATemplate covers the behavior change: a function has
+// already produced its final content, so the result must not be reinterpreted
+// as a dotprompt template. Previously text with literal braces failed to parse
+// and text resembling a placeholder was silently substituted.
+func TestContentFnResultIsNotATemplate(t *testing.T) {
+	literal := "how do I write {{#if x}} in handlebars? Also {{name}} and a bare {{"
+
+	t.Run("prompt fn", func(t *testing.T) {
+		_, p, get := capturePrompt(t, "verbatimPrompt",
+			WithInputType(fnTestInput{}),
+			WithPromptFn(func(ctx context.Context, in fnTestInput) (string, error) {
+				return literal, nil
+			}),
+		)
+		if _, err := p.Execute(context.Background(), WithInput(fnTestInput{Name: "bob"})); err != nil {
+			t.Fatalf("verbatim text should not be parsed as a template: %v", err)
+		}
+		req := (*get)()
+		if got := req.Messages[len(req.Messages)-1].Text(); got != literal {
+			t.Errorf("user text = %q, want %q", got, literal)
+		}
+	})
+
+	t.Run("system fn", func(t *testing.T) {
+		_, p, get := capturePrompt(t, "verbatimSystem",
+			WithInputType(fnTestInput{}),
+			WithSystemFn(func(ctx context.Context, in fnTestInput) (string, error) {
+				return literal, nil
+			}),
+		)
+		if _, err := p.Execute(context.Background(), WithInput(fnTestInput{Name: "bob"})); err != nil {
+			t.Fatalf("verbatim text should not be parsed as a template: %v", err)
+		}
+		req := (*get)()
+		if req.Messages[0].Role != RoleSystem {
+			t.Errorf("Messages[0].Role = %q, want %q", req.Messages[0].Role, RoleSystem)
+		}
+		if got := req.Messages[0].Text(); got != literal {
+			t.Errorf("system text = %q, want %q", got, literal)
+		}
+	})
+
+	t.Run("static messages", func(t *testing.T) {
+		_, p, get := capturePrompt(t, "verbatimStatic",
+			WithInputType(fnTestInput{}),
+			WithMessages(NewUserTextMessage(literal)),
+			WithPrompt("ok"),
+		)
+		if _, err := p.Execute(context.Background(), WithInput(fnTestInput{Name: "bob"})); err != nil {
+			t.Fatalf("verbatim history should not be parsed as a template: %v", err)
+		}
+		req := (*get)()
+		if got := req.Messages[0].Text(); got != literal {
+			t.Errorf("message text = %q, want %q", got, literal)
+		}
+	})
+
+	t.Run("messages fn", func(t *testing.T) {
+		_, p, get := capturePrompt(t, "verbatimMessages",
+			WithInputType(fnTestInput{}),
+			WithMessagesFn(func(ctx context.Context, in fnTestInput) ([]*Message, error) {
+				return []*Message{NewUserTextMessage(literal)}, nil
+			}),
+		)
+		if _, err := p.Execute(context.Background(), WithInput(fnTestInput{Name: "bob"})); err != nil {
+			t.Fatalf("verbatim history should not be parsed as a template: %v", err)
+		}
+		req := (*get)()
+		if got := req.Messages[0].Text(); got != literal {
+			t.Errorf("message text = %q, want %q", got, literal)
+		}
+	})
+
+	t.Run("WithPrompt template text is still rendered", func(t *testing.T) {
+		_, p, get := capturePrompt(t, "stillTemplated",
+			WithInputType(fnTestInput{}),
+			WithPrompt("talk like a {{theme}}"),
+		)
+		if _, err := p.Execute(context.Background(), WithInput(fnTestInput{Theme: "ninja"})); err != nil {
+			t.Fatal(err)
+		}
+		req := (*get)()
+		if got, want := req.Messages[0].Text(), "talk like a ninja"; got != want {
+			t.Errorf("user text = %q, want %q", got, want)
+		}
+	})
+}
+
+// TestHistoryStaysOutOfGenerationContext guards the scoping of the history
+// context: Execute attaches history to a context used only for Render, so the
+// model, tools, and any prompt nested under the generate loop must never see
+// it. Before the fix, a prompt executed from inside a tool inherited the outer
+// prompt's entire conversation.
+func TestHistoryStaysOutOfGenerationContext(t *testing.T) {
+	r := newTestRegistry(t)
+	var leaked []*Message
+	m := defineFakeModel(t, r, fakeModelConfig{
+		name: "test/leakModel",
+		handler: func(ctx context.Context, req *ModelRequest, cb ModelStreamCallback) (*ModelResponse, error) {
+			leaked = HistoryFromContext(ctx)
+			return &ModelResponse{Message: NewModelTextMessage("ok")}, nil
+		},
+	})
+	p := DefinePrompt(r, "leakProbe", WithModel(m), WithPrompt("q"))
+	if _, err := p.Execute(context.Background(), WithMessages(NewUserTextMessage("outer history"))); err != nil {
+		t.Fatal(err)
+	}
+	if leaked != nil {
+		t.Errorf("history leaked into the generation context: %v", leaked)
+	}
+}
+
+// TestFnMessagesNotMutatedByInstructionInjection guards the uniform cloning in
+// renderMessages: messages returned by WithMessagesFn typically alias a
+// session or the caller's own slice, and injectInstructions appends to its
+// target message in place, so splicing them by reference corrupted
+// caller-owned history.
+func TestFnMessagesNotMutatedByInstructionInjection(t *testing.T) {
+	r := newTestRegistry(t)
+	m := defineFakeModel(t, r, fakeModelConfig{
+		name: "test/fnMutModel",
+		handler: func(ctx context.Context, req *ModelRequest, cb ModelStreamCallback) (*ModelResponse, error) {
+			return &ModelResponse{Message: NewModelTextMessage(`{"name":"x","theme":"y"}`)}, nil
+		},
+	})
+
+	t.Run("prompt-level MessagesFn", func(t *testing.T) {
+		shared := NewUserTextMessage("session-owned")
+		p := DefinePrompt(r, "fnMutPrompt",
+			WithModel(m),
+			WithMessagesFn(func(ctx context.Context, _ any) ([]*Message, error) {
+				return []*Message{shared}, nil
+			}),
+			WithOutputType(fnTestInput{}),
+			WithCustomConstrainedOutput(),
+		)
+		if _, err := p.Execute(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(shared.Content) != 1 {
+			t.Errorf("caller-owned message mutated: len(Content) = %d, want 1", len(shared.Content))
+		}
+	})
+
+	t.Run("execute-time MessagesFn", func(t *testing.T) {
+		shared := NewUserTextMessage("session-owned")
+		p := DefinePrompt(r, "fnMutExec",
+			WithModel(m),
+			WithOutputType(fnTestInput{}),
+			WithCustomConstrainedOutput(),
+		)
+		if _, err := p.Execute(context.Background(), WithMessagesFn(func(ctx context.Context, _ any) ([]*Message, error) {
+			return []*Message{shared}, nil
+		})); err != nil {
+			t.Fatal(err)
+		}
+		if len(shared.Content) != 1 {
+			t.Errorf("caller-owned message mutated: len(Content) = %d, want 1", len(shared.Content))
+		}
+	})
+}
+
+// TestHistorySplicedAfterStaticSystemMessage guards the ordering invariant: a
+// system message leads the request even when it is declared as the first
+// entry of WithMessages rather than via WithSystem, since providers commonly
+// require system-first.
+func TestHistorySplicedAfterStaticSystemMessage(t *testing.T) {
+	_, p, get := capturePrompt(t, "staticSystemOrder",
+		WithMessages(NewSystemTextMessage("persona"), NewUserTextMessage("few-shot in"), NewModelTextMessage("few-shot out")),
+		WithPrompt("now answer"),
+	)
+	if _, err := p.Execute(context.Background(), WithMessages(NewUserTextMessage("history"))); err != nil {
+		t.Fatal(err)
+	}
+	req := (*get)()
+	var got []string
+	for _, msg := range req.Messages {
+		got = append(got, string(msg.Role)+":"+msg.Text())
+	}
+	want := []string{"system:persona", "user:history", "user:few-shot in", "model:few-shot out", "user:now answer"}
+	if len(got) != len(want) {
+		t.Fatalf("messages = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("messages = %v, want %v", got, want)
+		}
+	}
+}
+
+// TestEmptyStringFnEmitsNoMessage guards textPartsFn's empty-string rule: a
+// content function returning "" means "no content this time" and must not
+// produce an empty message, which some providers reject.
+func TestEmptyStringFnEmitsNoMessage(t *testing.T) {
+	_, p, get := capturePrompt(t, "emptySystemFn",
+		WithSystemFn(func(ctx context.Context, _ any) (string, error) { return "", nil }),
+		WithPrompt("q"),
+	)
+	if _, err := p.Execute(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	req := (*get)()
+	if len(req.Messages) != 1 || req.Messages[0].Role != RoleUser {
+		t.Errorf("expected only the user message, got %d messages", len(req.Messages))
+	}
+}
+
+// TestDocsFnSkippedOnExecuteOverride guards the docs-override marker:
+// execute-time WithDocs replaces the prompt's documents, so the prompt's
+// WithDocsFn (typically a retrieval query) must not run for a result that
+// would be discarded.
+func TestDocsFnSkippedOnExecuteOverride(t *testing.T) {
+	calls := 0
+	_, p, get := capturePrompt(t, "docsOverride",
+		WithPrompt("q"),
+		WithDocsFn(func(ctx context.Context, _ any) ([]*Document, error) {
+			calls++
+			return []*Document{DocumentFromText("expensive retrieval", nil)}, nil
+		}),
+	)
+	if _, err := p.Execute(context.Background(), WithDocs(DocumentFromText("override", nil))); err != nil {
+		t.Fatal(err)
+	}
+	req := (*get)()
+	if calls != 0 {
+		t.Errorf("DocsFn ran %d times despite execute-time docs override", calls)
+	}
+	if len(req.Docs) != 1 || req.Docs[0].Content[0].Text != "override" {
+		t.Errorf("request docs = %+v, want the override doc", req.Docs)
+	}
+}
+
+// TestEmptyWithMessagesStillConflicts guards the nil-slice normalization in
+// WithMessages: passing a nil history slice must still register the option as
+// set so combining it with WithMessagesFn errors deterministically.
+func TestEmptyWithMessagesStillConflicts(t *testing.T) {
+	var nilMsgs []*Message
+	opts := &generateOptions{}
+	if err := WithMessages(nilMsgs...).applyGenerate(opts); err != nil {
+		t.Fatalf("first WithMessages: %v", err)
+	}
+	err := WithMessagesFn(func(ctx context.Context, _ any) ([]*Message, error) { return nil, nil }).applyGenerate(opts)
+	if err == nil {
+		t.Error("expected a conflict error combining WithMessages and WithMessagesFn")
+	}
+}
+
+// TestLiteralPercentSurvivesWithPrompt guards the Sprintf guard in
+// WithSystem/WithPrompt: with no args the text is used as-is, so a literal %
+// is not corrupted into %!x(MISSING) noise.
+func TestLiteralPercentSurvivesWithPrompt(t *testing.T) {
+	_, p, get := capturePrompt(t, "literalPercent",
+		WithPrompt("Give me 50% off %s copy"),
+	)
+	if _, err := p.Execute(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	req := (*get)()
+	if got, want := req.Messages[0].Text(), "Give me 50% off %s copy"; got != want {
+		t.Errorf("prompt text = %q, want %q", got, want)
+	}
+}
+
+// TestStaticMessagesNotSharedAcrossExecutions guards the defensive cloning of
+// prompt-declared messages. Messages given to WithMessages live on the prompt
+// and are reused by every execution, while injectInstructions appends an
+// output part to its target message in place, so handing out the originals
+// would let one execution alter the prompt for the next.
+func TestStaticMessagesNotSharedAcrossExecutions(t *testing.T) {
+	shared := NewUserTextMessage("stored on the prompt")
+	shared.Metadata = map[string]any{"origin": "config"}
+
+	r := newTestRegistry(t)
+	var captured *ModelRequest
+	m := defineFakeModel(t, r, fakeModelConfig{
+		name: "test/sharedMessages",
+		handler: func(ctx context.Context, req *ModelRequest, cb ModelStreamCallback) (*ModelResponse, error) {
+			captured = req
+			// Stamp metadata the way middleware or the agent loop does; the
+			// write must land on a clone, never on the prompt's stored map.
+			for _, msg := range req.Messages {
+				if msg.Metadata == nil {
+					msg.Metadata = map[string]any{}
+				}
+				msg.Metadata["stamped"] = true
+			}
+			return &ModelResponse{Message: NewModelTextMessage(`{"name":"x","theme":"y"}`)}, nil
+		},
+	})
+
+	// Custom constrained output makes the formatter inject output instructions
+	// rather than relying on the model's native support, and with no system
+	// message the target is the last user message: the shared one.
+	p := DefinePrompt(r, "sharedMessages",
+		WithModel(m),
+		WithMessages(shared),
+		WithOutputType(fnTestInput{}),
+		WithCustomConstrainedOutput(),
+	)
+
+	for i := range 2 {
+		if _, err := p.Execute(context.Background()); err != nil {
+			t.Fatalf("execution %d: %v", i, err)
+		}
+		if got := len(shared.Content); got != 1 {
+			t.Fatalf("execution %d mutated the prompt's stored message: len(Content) = %d, want 1", i, got)
+		}
+		if _, ok := shared.Metadata["stamped"]; ok {
+			t.Fatalf("execution %d: metadata stamp leaked into the prompt's stored message: %v", i, shared.Metadata)
+		}
+		if got := len(captured.Messages[0].Content); got != 2 {
+			t.Errorf("execution %d: len(request Content) = %d, want 2 (text + injected instructions)", i, got)
+		}
+	}
+}
+
+// TestPartsFnMultimodal covers content functions that return non-text parts,
+// which previously required smuggling a {{media}} helper through the template.
+func TestPartsFnMultimodal(t *testing.T) {
+	r := newTestRegistry(t)
+	var captured *ModelRequest
+	m := defineFakeModel(t, r, fakeModelConfig{
+		name: "test/mediaModel",
+		supports: &ModelSupports{
+			Media:      true,
+			Multiturn:  true,
+			SystemRole: true,
+		},
+		handler: func(ctx context.Context, req *ModelRequest, cb ModelStreamCallback) (*ModelResponse, error) {
+			captured = req
+			return &ModelResponse{Message: NewModelTextMessage("ok")}, nil
+		},
+	})
+
+	p := DefinePrompt(r, "partsFn",
+		WithModel(m),
+		WithInputType(fnTestInput{}),
+		WithPromptPartsFn(func(ctx context.Context, in fnTestInput) ([]*Part, error) {
+			return []*Part{
+				NewTextPart("describe this for " + in.Name),
+				NewMediaPart("image/png", "https://example.com/a.png"),
+			}, nil
+		}),
+	)
+
+	if _, err := p.Execute(context.Background(), WithInput(fnTestInput{Name: "bob"})); err != nil {
+		t.Fatal(err)
+	}
+
+	content := captured.Messages[len(captured.Messages)-1].Content
+	if len(content) != 2 {
+		t.Fatalf("len(content) = %d, want 2", len(content))
+	}
+	if got, want := content[0].Text, "describe this for bob"; got != want {
+		t.Errorf("content[0].Text = %q, want %q", got, want)
+	}
+	if !content[1].IsMedia() {
+		t.Errorf("content[1] is not media: %+v", content[1])
+	}
+}
+
+// TestWithDocsFn covers input-dependent document selection at prompt definition
+// time, the Go counterpart of the JS docs resolver.
+func TestWithDocsFn(t *testing.T) {
+	r := newTestRegistry(t)
+	var captured *ModelRequest
+	m := defineFakeModel(t, r, fakeModelConfig{
+		name: "test/docsFnModel",
+		handler: func(ctx context.Context, req *ModelRequest, cb ModelStreamCallback) (*ModelResponse, error) {
+			captured = req
+			return &ModelResponse{Message: NewModelTextMessage("ok")}, nil
+		},
+	})
+
+	t.Run("resolved from input", func(t *testing.T) {
+		p := DefinePrompt(r, "docsFn",
+			WithModel(m),
+			WithInputType(fnTestInput{}),
+			WithPrompt("question"),
+			WithDocsFn(func(ctx context.Context, in fnTestInput) ([]*Document, error) {
+				return []*Document{DocumentFromText("doc for "+in.Name, nil)}, nil
+			}),
+		)
+		if _, err := p.Execute(context.Background(), WithInput(fnTestInput{Name: "bob"})); err != nil {
+			t.Fatal(err)
+		}
+		if len(captured.Docs) != 1 {
+			t.Fatalf("len(Docs) = %d, want 1", len(captured.Docs))
+		}
+		if got, want := captured.Docs[0].Content[0].Text, "doc for bob"; got != want {
+			t.Errorf("doc text = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("static docs at definition time", func(t *testing.T) {
+		p := DefinePrompt(r, "staticDocs",
+			WithModel(m),
+			WithPrompt("question"),
+			WithDocs(DocumentFromText("static doc", nil)),
+		)
+		if _, err := p.Execute(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(captured.Docs) != 1 {
+			t.Fatalf("len(Docs) = %d, want 1", len(captured.Docs))
+		}
+		if got, want := captured.Docs[0].Content[0].Text, "static doc"; got != want {
+			t.Errorf("doc text = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("error propagates", func(t *testing.T) {
+		p := DefinePrompt(r, "docsFnErr",
+			WithModel(m),
+			WithPrompt("question"),
+			WithDocsFn(func(ctx context.Context, in fnTestInput) ([]*Document, error) {
+				return nil, errTestDocs
+			}),
+		)
+		_, err := p.Execute(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "resolving docs") {
+			t.Errorf("err = %v, want it to mention resolving docs", err)
+		}
+	})
+}
+
+var errTestDocs = errTest("docs unavailable")
+
+type errTest string
+
+func (e errTest) Error() string { return string(e) }
+
+// TestHistoryFromContext covers the history handoff: a prompt that declares its
+// own messages owns the caller's history rather than having it appended behind
+// the function's back.
+func TestHistoryFromContext(t *testing.T) {
+	t.Run("MessagesFn reads and reorders history", func(t *testing.T) {
+		_, p, get := capturePrompt(t, "historyFn",
+			WithSystem("sys"),
+			WithPrompt("now answer"),
+			WithMessagesFn(func(ctx context.Context, _ any) ([]*Message, error) {
+				history := HistoryFromContext(ctx)
+				// Prove the function can do what plain appending cannot:
+				// collapse the history into a single summary message.
+				summary := make([]string, 0, len(history))
+				for _, m := range history {
+					summary = append(summary, m.Text())
+				}
+				return []*Message{NewModelTextMessage("summary: " + strings.Join(summary, "|"))}, nil
+			}),
+		)
+
+		if _, err := p.Execute(context.Background(), WithMessages(
+			NewUserTextMessage("first"),
+			NewModelTextMessage("second"),
+		)); err != nil {
+			t.Fatal(err)
+		}
+
+		req := (*get)()
+		if len(req.Messages) != 3 {
+			t.Fatalf("len(Messages) = %d, want 3 (system, summary, user)", len(req.Messages))
+		}
+		if got, want := req.Messages[1].Text(), "summary: first|second"; got != want {
+			t.Errorf("Messages[1] = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("no history attached outside Execute", func(t *testing.T) {
+		if got := HistoryFromContext(context.Background()); got != nil {
+			t.Errorf("HistoryFromContext = %v, want nil", got)
+		}
+	})
+
+	t.Run("execute-time messages used when prompt declares none", func(t *testing.T) {
+		_, p, get := capturePrompt(t, "historyFallback",
+			WithSystem("sys"),
+			WithPrompt("now answer"),
+		)
+		if _, err := p.Execute(context.Background(), WithMessages(NewModelTextMessage("prior"))); err != nil {
+			t.Fatal(err)
+		}
+		req := (*get)()
+		if len(req.Messages) != 3 {
+			t.Fatalf("len(Messages) = %d, want 3", len(req.Messages))
+		}
+		if got, want := req.Messages[1].Text(), "prior"; got != want {
+			t.Errorf("Messages[1] = %q, want %q", got, want)
+		}
+	})
+
+	// Unlike the JS SDK, a prompt with static messages does not swallow the
+	// caller's history: adding few-shot examples to a prompt must not silently
+	// drop the conversation its callers pass in.
+	t.Run("static prompt messages keep execute-time history", func(t *testing.T) {
+		_, p, get := capturePrompt(t, "historyPlusStatic",
+			WithSystem("sys"),
+			WithMessages(NewUserTextMessage("example in"), NewModelTextMessage("example out")),
+			WithPrompt("now answer"),
+		)
+		if _, err := p.Execute(context.Background(), WithMessages(NewModelTextMessage("prior"))); err != nil {
+			t.Fatal(err)
+		}
+		req := (*get)()
+		var texts []string
+		for _, m := range req.Messages {
+			texts = append(texts, m.Text())
+		}
+		want := []string{"sys", "prior", "example in", "example out", "now answer"}
+		if len(texts) != len(want) {
+			t.Fatalf("messages = %v, want %v", texts, want)
+		}
+		for i := range want {
+			if texts[i] != want[i] {
+				t.Errorf("messages = %v, want %v", texts, want)
+				break
+			}
+		}
+	})
+}
+
+// TestStateFromContext covers the accessor that exposes session state to
+// content functions, the counterpart of {{@state}} in templates.
+func TestStateFromContext(t *testing.T) {
+	type myState struct {
+		Tier string `json:"tier"`
+	}
+
+	t.Run("decodes attached state", func(t *testing.T) {
+		ctx := base.WithPromptState(context.Background(), func() any {
+			return map[string]any{"tier": "pro"}
+		})
+		got, ok, err := StateFromContext[myState](ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			t.Fatal("ok = false, want true")
+		}
+		if got.Tier != "pro" {
+			t.Errorf("Tier = %q, want %q", got.Tier, "pro")
+		}
+	})
+
+	t.Run("reports absence", func(t *testing.T) {
+		_, ok, err := StateFromContext[myState](context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			t.Error("ok = true, want false when no state is attached")
+		}
+	})
+
+	t.Run("reachable from a content function", func(t *testing.T) {
+		_, p, get := capturePrompt(t, "stateFn",
+			WithPromptFn(func(ctx context.Context, _ any) (string, error) {
+				state, ok, err := StateFromContext[myState](ctx)
+				if err != nil {
+					return "", err
+				}
+				if !ok {
+					return "anonymous", nil
+				}
+				return "tier " + state.Tier, nil
+			}),
+		)
+		ctx := base.WithPromptState(context.Background(), func() any {
+			return map[string]any{"tier": "enterprise"}
+		})
+		if _, err := p.Execute(ctx); err != nil {
+			t.Fatal(err)
+		}
+		req := (*get)()
+		if got, want := req.Messages[0].Text(), "tier enterprise"; got != want {
+			t.Errorf("user text = %q, want %q", got, want)
+		}
+	})
+}
+
+// TestContentFnErrorPropagates makes sure a coercion failure surfaces as an
+// error rather than a panic, which is what the old type assertions produced.
+func TestContentFnErrorPropagates(t *testing.T) {
+	r := newTestRegistry(t)
+	m := defineFakeModel(t, r, fakeModelConfig{name: "test/coerceErr"})
+
+	type numeric struct {
+		Count int `json:"name"` // deliberately mistyped against the input
+	}
+
+	p := DefinePrompt(r, "coerceErr",
+		WithModel(m),
+		WithInputSchema(map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"name": map[string]any{"type": "string"}},
+		}),
+		WithPromptFn(func(ctx context.Context, in numeric) (string, error) {
+			return "unreachable", nil
+		}),
+	)
+
+	_, err := p.Execute(context.Background(), WithInput(map[string]any{"name": "bob"}))
+	if err == nil {
+		t.Fatal("expected an error, got nil")
+	}
+	if !strings.Contains(err.Error(), "cannot convert prompt input") {
+		t.Errorf("err = %v, want it to explain the input conversion failure", err)
+	}
+}
+
+// findMessageText returns the message whose first text part equals want.
+func findMessageText(t *testing.T, msgs []*Message, want string) *Message {
+	t.Helper()
+	for _, m := range msgs {
+		for _, p := range m.Content {
+			if p.IsText() && p.Text == want {
+				return m
+			}
+		}
+	}
+	t.Fatalf("no message with text %q in %v", want, msgs)
+	return nil
+}
+
+// TestStaticMessagesAreVerbatim covers the divergence that made conversation
+// history unusable: text given to [WithMessages] used to be compiled as a
+// dotprompt template, so a user asking about handlebars turned into a parse
+// error rather than a request. The JS SDK compiles only the string form of
+// messages and passes a MessageData[] through untouched, and the Generate path
+// here never templated messages either, so the prompt path was alone in doing
+// it.
+func TestStaticMessagesAreVerbatim(t *testing.T) {
+	const handlebars = "how do I write {{#if x}} in handlebars?"
+
+	t.Run("declared on the prompt", func(t *testing.T) {
+		_, p, get := capturePrompt(t, "staticVerbatimDef",
+			WithMessages(NewUserTextMessage(handlebars)),
+			WithPrompt("hi"),
+		)
+		if _, err := p.Execute(context.Background()); err != nil {
+			t.Fatalf("Execute() error = %v", err)
+		}
+		findMessageText(t, (*get)().Messages, handlebars)
+	})
+
+	t.Run("supplied at execution time", func(t *testing.T) {
+		_, p, get := capturePrompt(t, "staticVerbatimExec", WithPrompt("hi"))
+		if _, err := p.Execute(context.Background(),
+			WithMessages(NewUserTextMessage(handlebars)),
+		); err != nil {
+			t.Fatalf("Execute() error = %v", err)
+		}
+		findMessageText(t, (*get)().Messages, handlebars)
+	})
+
+	// A prompt's own text is still a template, so one request can carry an
+	// expanded prompt alongside an unexpanded message.
+	t.Run("prompt text still renders", func(t *testing.T) {
+		_, p, get := capturePrompt(t, "staticVerbatimMixed",
+			WithInputType(fnTestInput{}),
+			WithMessages(NewUserTextMessage("literal {{name}}")),
+			WithPrompt("rendered {{name}}"),
+		)
+		if _, err := p.Execute(context.Background(),
+			WithInput(fnTestInput{Name: "bob"}),
+		); err != nil {
+			t.Fatalf("Execute() error = %v", err)
+		}
+		msgs := (*get)().Messages
+		findMessageText(t, msgs, "literal {{name}}")
+		findMessageText(t, msgs, "rendered bob")
+	})
+}
+
+// TestStaticMessagesCopiedPerExecution covers why declared messages are copied
+// rather than forwarded by reference: injectInstructions appends an output
+// instruction to a message in place, and a prompt's declared messages are
+// shared by every execution of it.
+func TestStaticMessagesCopiedPerExecution(t *testing.T) {
+	shared := NewUserTextMessage("history")
+	_, p, get := capturePrompt(t, "staticIsolation",
+		WithMessages(shared),
+		WithPrompt("hi"),
+	)
+
+	for i := 0; i < 2; i++ {
+		if _, err := p.Execute(context.Background()); err != nil {
+			t.Fatalf("Execute() %d error = %v", i, err)
+		}
+
+		got := findMessageText(t, (*get)().Messages, "history")
+		if got == shared {
+			t.Fatal("request reused the declared *Message; later stages mutate messages in place")
+		}
+
+		// Stand in for injectInstructions, which appends to its target.
+		got.Content = append(got.Content, NewTextPart("injected"))
+
+		if len(shared.Content) != 1 {
+			t.Fatalf("declared message grew to %d parts after execution %d", len(shared.Content), i)
+		}
+	}
+}
