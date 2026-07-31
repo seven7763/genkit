@@ -836,10 +836,12 @@ func LookupMiddleware(g *Genkit, name string) *ai.MiddlewareDesc {
 // braces without being reinterpreted as a template.
 //   - [ai.WithPrompt]: Set the user prompt template (supports {{variable}} syntax)
 //   - [ai.WithPromptFn]: Set a function that generates the user prompt from the input
-//   - [ai.WithPromptPartsFn]: As above, returning multi-part content such as media
+//   - [ai.WithPromptParts]: Set fixed multi-part user content, such as text plus media
+//   - [ai.WithPromptPartsFn]: As above, derived from the input
 //   - [ai.WithSystem]: Set system instructions template
 //   - [ai.WithSystemFn]: Set a function that generates system instructions from the input
-//   - [ai.WithSystemPartsFn]: As above, returning multi-part content such as media
+//   - [ai.WithSystemParts]: Set fixed multi-part system content, such as text plus media
+//   - [ai.WithSystemPartsFn]: As above, derived from the input
 //   - [ai.WithMessages]: Provide static conversation history
 //   - [ai.WithMessagesFn]: Provide a function that generates conversation history
 //
@@ -1057,10 +1059,12 @@ func GenerateWithRequest(ctx context.Context, g *Genkit, actionOpts *ai.Generate
 // [DefinePrompt] for templates and input-driven content.
 //   - [ai.WithPrompt]: Set the user prompt (supports format strings)
 //   - [ai.WithPromptFn]: Set a function that generates the user prompt dynamically
-//   - [ai.WithPromptPartsFn]: As above, returning multi-part content such as media
+//   - [ai.WithPromptParts]: Set fixed multi-part user content, such as text plus media
+//   - [ai.WithPromptPartsFn]: As above, from a function
 //   - [ai.WithSystem]: Set system instructions
 //   - [ai.WithSystemFn]: Set a function that generates system instructions dynamically
-//   - [ai.WithSystemPartsFn]: As above, returning multi-part content such as media
+//   - [ai.WithSystemParts]: Set fixed multi-part system content, such as text plus media
+//   - [ai.WithSystemPartsFn]: As above, from a function
 //   - [ai.WithMessages]: Provide conversation history
 //   - [ai.WithMessagesFn]: Provide a function that generates conversation history
 //
