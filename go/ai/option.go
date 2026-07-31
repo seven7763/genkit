@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/firebase/genkit/go/core"
 )
@@ -98,6 +99,15 @@ func coerceFn[In, Out any](fn func(context.Context, In) (Out, error)) func(conte
 			return zero, err
 		}
 		return fn(ctx, in)
+	}
+}
+
+// staticPartsFn adapts a fixed set of parts to a [PartsFn], handing out a
+// fresh slice per render so that later stages appending to the message's
+// content cannot reach the parts stored on the prompt.
+func staticPartsFn(parts []*Part) PartsFn {
+	return func(context.Context, any) ([]*Part, error) {
+		return slices.Clone(parts), nil
 	}
 }
 
@@ -570,7 +580,7 @@ type PromptingOption interface {
 func (o *promptingOptions) applyPrompting(opts *promptingOptions) error {
 	if o.SystemText != nil || o.SystemFn != nil {
 		if opts.SystemText != nil || opts.SystemFn != nil {
-			return errors.New("cannot set system text more than once (either WithSystem, WithSystemFn, or WithSystemPartsFn)")
+			return errors.New("cannot set system text more than once (either WithSystem, WithSystemParts, WithSystemFn, or WithSystemPartsFn)")
 		}
 		opts.SystemText = o.SystemText
 		opts.SystemFn = o.SystemFn
@@ -578,7 +588,7 @@ func (o *promptingOptions) applyPrompting(opts *promptingOptions) error {
 
 	if o.PromptText != nil || o.PromptFn != nil {
 		if opts.PromptText != nil || opts.PromptFn != nil {
-			return errors.New("cannot set prompt text more than once (either WithPrompt, WithPromptFn, or WithPromptPartsFn)")
+			return errors.New("cannot set prompt text more than once (either WithPrompt, WithPromptParts, WithPromptFn, or WithPromptPartsFn)")
 		}
 		opts.PromptText = o.PromptText
 		opts.PromptFn = o.PromptFn
@@ -626,6 +636,17 @@ func WithSystemFn[In any](fn func(context.Context, In) (string, error)) Promptin
 	return &promptingOptions{SystemFn: textPartsFn(fn)}
 }
 
+// WithSystemParts sets the content of the system prompt message.
+// The system prompt is always the first message in the list.
+//
+// It is the multi-part form of [WithSystem], for system instructions that mix
+// text with media or other non-text parts. The parts are used verbatim: unlike
+// [WithSystem] text, they are not rendered as a dotprompt template. Use
+// [WithSystemPartsFn] when the content depends on the prompt's input.
+func WithSystemParts(parts ...*Part) PromptingOption {
+	return &promptingOptions{SystemFn: staticPartsFn(parts)}
+}
+
 // WithSystemPartsFn sets the function that generates the content of the system
 // prompt message. The system prompt is always the first message in the list.
 //
@@ -663,6 +684,25 @@ func WithPrompt(text string, args ...any) PromptingOption {
 // braces. Use [WithPromptPartsFn] to return non-text content.
 func WithPromptFn[In any](fn func(context.Context, In) (string, error)) PromptingOption {
 	return &promptingOptions{PromptFn: textPartsFn(fn)}
+}
+
+// WithPromptParts sets the content of the user prompt message.
+// The user prompt is always the last message in the list.
+//
+// It is the multi-part form of [WithPrompt], for prompts that mix text with
+// media or other non-text parts. The parts are used verbatim: unlike
+// [WithPrompt] text, they are not rendered as a dotprompt template. Use
+// [WithPromptPartsFn] when the content depends on the prompt's input.
+//
+//	genkit.Generate(ctx, g,
+//		ai.WithModelName("googleai/gemini-flash-latest"),
+//		ai.WithPromptParts(
+//			ai.NewTextPart("What is in this image?"),
+//			ai.NewMediaPart("image/png", imageURL),
+//		),
+//	)
+func WithPromptParts(parts ...*Part) PromptingOption {
+	return &promptingOptions{PromptFn: staticPartsFn(parts)}
 }
 
 // WithPromptPartsFn sets the function that generates the content of the user

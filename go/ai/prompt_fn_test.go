@@ -865,3 +865,123 @@ func TestStaticMessagesCopiedPerExecution(t *testing.T) {
 		}
 	}
 }
+
+// TestStaticPartsOptions covers the value forms of the multi-part content
+// options, for prompts whose media is fixed rather than input-dependent.
+func TestStaticPartsOptions(t *testing.T) {
+	r := newTestRegistry(t)
+	var captured *ModelRequest
+	m := defineFakeModel(t, r, fakeModelConfig{
+		name: "test/staticParts",
+		supports: &ModelSupports{
+			Media:      true,
+			Multiturn:  true,
+			SystemRole: true,
+		},
+		handler: func(ctx context.Context, req *ModelRequest, cb ModelStreamCallback) (*ModelResponse, error) {
+			captured = req
+			return &ModelResponse{Message: NewModelTextMessage("ok")}, nil
+		},
+	})
+
+	p := DefinePrompt(r, "staticParts",
+		WithModel(m),
+		WithSystemParts(NewTextPart("you are a vision assistant")),
+		WithPromptParts(
+			NewTextPart("what is in this image? {{not_a_template}}"),
+			NewMediaPart("image/png", "https://example.com/a.png"),
+		),
+	)
+	if _, err := p.Execute(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, want := len(captured.Messages), 2; got != want {
+		t.Fatalf("len(Messages) = %d, want %d", got, want)
+	}
+	if captured.Messages[0].Role != RoleSystem || captured.Messages[0].Text() != "you are a vision assistant" {
+		t.Errorf("system message = %+v", captured.Messages[0])
+	}
+	user := captured.Messages[1]
+	if user.Role != RoleUser || len(user.Content) != 2 {
+		t.Fatalf("user message = %+v", user)
+	}
+	// Parts are verbatim: the braces are not compiled as a template.
+	if got, want := user.Content[0].Text, "what is in this image? {{not_a_template}}"; got != want {
+		t.Errorf("user text = %q, want %q", got, want)
+	}
+	if !user.Content[1].IsMedia() {
+		t.Errorf("Content[1] is not media: %+v", user.Content[1])
+	}
+}
+
+// TestStaticPartsConflictWithText makes sure the value and template forms of
+// the same slot are still mutually exclusive.
+func TestStaticPartsConflictWithText(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		opts []PromptingOption
+	}{
+		{"system", []PromptingOption{WithSystem("text"), WithSystemParts(NewTextPart("parts"))}},
+		{"prompt", []PromptingOption{WithPrompt("text"), WithPromptParts(NewTextPart("parts"))}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := &promptOptions{}
+			var err error
+			for _, o := range tt.opts {
+				if err = o.applyPrompt(opts); err != nil {
+					break
+				}
+			}
+			if err == nil {
+				t.Error("expected a conflict error setting both the text and parts forms")
+			}
+		})
+	}
+}
+
+// TestInstructionInjectionDoesNotMutateCallerMessages covers the copy-on-write
+// in injectInstructions. GenerateWithRequest is public and takes the caller's
+// own message slice, so appending the output instructions in place stamped
+// them onto whatever the caller kept and, via the already-present bail-out,
+// suppressed injection on every later turn.
+func TestInstructionInjectionDoesNotMutateCallerMessages(t *testing.T) {
+	r := newTestRegistry(t)
+	var captured *ModelRequest
+	defineFakeModel(t, r, fakeModelConfig{
+		name: "test/injectCOW",
+		handler: func(ctx context.Context, req *ModelRequest, cb ModelStreamCallback) (*ModelResponse, error) {
+			captured = req
+			return &ModelResponse{Message: NewModelTextMessage(`{"name":"x","theme":"y"}`)}, nil
+		},
+	})
+
+	mine := NewUserTextMessage("my own message")
+	schema := map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"name": map[string]any{"type": "string"}},
+	}
+
+	for i := range 2 {
+		_, err := GenerateWithRequest(context.Background(), r, &GenerateActionOptions{
+			Model:    "test/injectCOW",
+			Messages: []*Message{mine},
+			Output: &GenerateActionOutputConfig{
+				Format:      OutputFormatJSON,
+				JsonSchema:  schema,
+				Constrained: false,
+			},
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("run %d: %v", i, err)
+		}
+		if got := len(mine.Content); got != 1 {
+			t.Fatalf("run %d mutated the caller's message: len(Content) = %d, want 1", i, got)
+		}
+		// Every run must still get its own instructions, which the bail-out
+		// would have skipped had the previous run mutated the original.
+		if got := len(captured.Messages[0].Content); got != 2 {
+			t.Errorf("run %d: request Content = %d parts, want 2 (text + instructions)", i, got)
+		}
+	}
+}
