@@ -15,6 +15,8 @@
 package ai
 
 import (
+	"slices"
+
 	"github.com/firebase/genkit/go/core"
 	"github.com/firebase/genkit/go/core/api"
 )
@@ -108,7 +110,15 @@ func resolveFormat(reg api.Registry, schema map[string]any, format string) (Form
 	return nil, core.NewError(core.INVALID_ARGUMENT, "output format %q is invalid", format)
 }
 
-// injectInstructions looks through the messages and injects formatting directives
+// injectInstructions looks through the messages and injects formatting
+// directives, returning a new slice whose target message is a copy.
+//
+// The instructions belong to one request, while the messages routinely do not:
+// they may be a prompt's registered messages, a session's conversation, or a
+// caller's own slice passed straight to [GenerateWithRequest]. Appending to the
+// target in place stamped the instructions onto whatever the caller kept, which
+// then re-sent them on every later turn and, because of the bail-out above,
+// suppressed injection for the request that actually needed it.
 func injectInstructions(messages []*Message, instructions string) []*Message {
 	if instructions == "" {
 		return messages
@@ -146,9 +156,14 @@ func injectInstructions(messages []*Message, instructions string) []*Message {
 		}
 	}
 
-	if targetIndex != -1 {
-		messages[targetIndex].Content = append(messages[targetIndex].Content, part)
+	if targetIndex == -1 {
+		return messages
 	}
 
-	return messages
+	out := slices.Clone(messages)
+	target := messages[targetIndex].Clone()
+	target.Content = append(target.Content, part)
+	out[targetIndex] = target
+
+	return out
 }
