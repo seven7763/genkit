@@ -19,6 +19,7 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -385,31 +386,128 @@ func TestFnMessagesNotMutatedByInstructionInjection(t *testing.T) {
 	})
 }
 
-// TestHistorySplicedAfterStaticSystemMessage guards the ordering invariant: a
-// system message leads the request even when it is declared as the first
-// entry of WithMessages rather than via WithSystem, since providers commonly
-// require system-first.
-func TestHistorySplicedAfterStaticSystemMessage(t *testing.T) {
-	_, p, get := capturePrompt(t, "staticSystemOrder",
-		WithMessages(NewSystemTextMessage("persona"), NewUserTextMessage("few-shot in"), NewModelTextMessage("few-shot out")),
-		WithPrompt("now answer"),
+// TestHistoryPlacementByMessagesForm covers who owns the messages passed to
+// Execute. A prompt that declares its own conversation places them, since only
+// it knows where its few-shot examples end; a prompt that declares none gets
+// them in the middle.
+func TestHistoryPlacementByMessagesForm(t *testing.T) {
+	history := []*Message{NewUserTextMessage("history in"), NewModelTextMessage("history out")}
+
+	t.Run("no declared messages puts history in the middle", func(t *testing.T) {
+		_, p, get := capturePrompt(t, "historyMiddle",
+			WithSystem("persona"),
+			WithPrompt("now answer"),
+		)
+		if _, err := p.Execute(context.Background(), WithMessages(history...)); err != nil {
+			t.Fatal(err)
+		}
+		assertMessages(t, (*get)(), "system:persona", "user:history in", "model:history out", "user:now answer")
+	})
+
+	t.Run("static messages own the conversation", func(t *testing.T) {
+		_, p, get := capturePrompt(t, "staticOwns",
+			WithMessages(NewUserTextMessage("few-shot in"), NewModelTextMessage("few-shot out")),
+			WithPrompt("now answer"),
+		)
+		if _, err := p.Execute(context.Background(), WithMessages(history...)); err != nil {
+			t.Fatal(err)
+		}
+		assertMessages(t, (*get)(), "user:few-shot in", "model:few-shot out", "user:now answer")
+	})
+
+	// Without an explicit {{history}} dotprompt places the conversation before
+	// the template's final user message, which is where a caller expects it.
+	t.Run("template places history implicitly", func(t *testing.T) {
+		_, p, get := capturePrompt(t, "templateImplicit",
+			WithMessagesTemplate(`{{role "system"}}persona
+{{role "user"}}few-shot in
+{{role "model"}}few-shot out
+{{role "user"}}now answer`),
+		)
+		if _, err := p.Execute(context.Background(), WithMessages(history...)); err != nil {
+			t.Fatal(err)
+		}
+		assertMessages(t, (*get)(), "system:persona", "user:few-shot in", "model:few-shot out",
+			"user:history in", "model:history out", "user:now answer")
+	})
+
+	t.Run("template places history explicitly", func(t *testing.T) {
+		_, p, get := capturePrompt(t, "templateExplicit",
+			WithMessagesTemplate(`{{role "system"}}persona
+{{history}}
+{{role "user"}}few-shot in`),
+		)
+		if _, err := p.Execute(context.Background(), WithMessages(history...)); err != nil {
+			t.Fatal(err)
+		}
+		assertMessages(t, (*get)(), "system:persona", "user:history in", "model:history out", "user:few-shot in")
+	})
+}
+
+// TestMessagesTemplateKeepsNonTextHistory covers the fidelity of the history
+// round trip: dotprompt decides where the messages go, but the originals are
+// restored, so kinds it cannot represent survive.
+func TestMessagesTemplateKeepsNonTextHistory(t *testing.T) {
+	toolReq := &Message{Role: RoleModel, Content: []*Part{
+		NewToolRequestPart(&ToolRequest{Name: "lookup", Input: map[string]any{"q": "x"}}),
+	}}
+
+	_, p, get := capturePrompt(t, "toolHistory",
+		WithMessagesTemplate(`{{role "system"}}persona
+{{role "user"}}now answer`),
 	)
-	if _, err := p.Execute(context.Background(), WithMessages(NewUserTextMessage("history"))); err != nil {
+	if _, err := p.Execute(context.Background(), WithMessages(toolReq)); err != nil {
 		t.Fatal(err)
 	}
 	req := (*get)()
+	for _, msg := range req.Messages {
+		for _, part := range msg.Content {
+			if part == nil {
+				t.Fatalf("history round trip produced a nil part: %v", req.Messages)
+			}
+			if part.ToolRequest != nil && part.ToolRequest.Name == "lookup" {
+				return
+			}
+		}
+	}
+	t.Errorf("tool request did not survive the history round trip: %v", req.Messages)
+}
+
+// TestSingleMessageSlotsRejectRoleBlocks pins the slot contract: WithSystem and
+// WithPrompt each fill one message, so a multi-role template is an error rather
+// than a silent takeover of the surrounding conversation. JS throws here too.
+func TestSingleMessageSlotsRejectRoleBlocks(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opt  PromptOption
+	}{
+		{"WithPrompt", WithPrompt(`ask{{role "model"}}answer`)},
+		{"WithSystem", WithSystem(`persona{{role "user"}}ask`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, p, _ := capturePrompt(t, "roleBlocks"+tc.name, tc.opt)
+			_, err := p.Execute(context.Background())
+			if err == nil {
+				t.Fatal("expected an error, got nil")
+			}
+			if !strings.Contains(err.Error(), tc.name) || !strings.Contains(err.Error(), "WithMessagesTemplate") {
+				t.Errorf("err = %v, want it to name the option and point at WithMessagesTemplate", err)
+			}
+		})
+	}
+}
+
+// assertMessages compares a request's messages as "role:text" strings. Text is
+// trimmed because a template puts each {{role}} block on its own line, so the
+// message text carries the newline that separated it from the next block.
+func assertMessages(t *testing.T, req *ModelRequest, want ...string) {
+	t.Helper()
 	var got []string
 	for _, msg := range req.Messages {
-		got = append(got, string(msg.Role)+":"+msg.Text())
+		got = append(got, string(msg.Role)+":"+strings.TrimSpace(msg.Text()))
 	}
-	want := []string{"system:persona", "user:history", "user:few-shot in", "model:few-shot out", "user:now answer"}
-	if len(got) != len(want) {
-		t.Fatalf("messages = %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("messages = %v, want %v", got, want)
-		}
+	if !slices.Equal(got, want) {
+		t.Fatalf("messages = %q, want %q", got, want)
 	}
 }
 
@@ -714,10 +812,10 @@ func TestHistoryFromContext(t *testing.T) {
 		}
 	})
 
-	// Unlike the JS SDK, a prompt with static messages does not swallow the
-	// caller's history: adding few-shot examples to a prompt must not silently
-	// drop the conversation its callers pass in.
-	t.Run("static prompt messages keep execute-time history", func(t *testing.T) {
+	// A prompt that declares static messages owns the conversation, matching
+	// JS: its examples are not a place to splice a caller's history into, and
+	// the forms that can place it are the template and the function.
+	t.Run("static prompt messages own the conversation", func(t *testing.T) {
 		_, p, get := capturePrompt(t, "historyPlusStatic",
 			WithSystem("sys"),
 			WithMessages(NewUserTextMessage("example in"), NewModelTextMessage("example out")),
@@ -726,21 +824,7 @@ func TestHistoryFromContext(t *testing.T) {
 		if _, err := p.Execute(context.Background(), WithMessages(NewModelTextMessage("prior"))); err != nil {
 			t.Fatal(err)
 		}
-		req := (*get)()
-		var texts []string
-		for _, m := range req.Messages {
-			texts = append(texts, m.Text())
-		}
-		want := []string{"sys", "prior", "example in", "example out", "now answer"}
-		if len(texts) != len(want) {
-			t.Fatalf("messages = %v, want %v", texts, want)
-		}
-		for i := range want {
-			if texts[i] != want[i] {
-				t.Errorf("messages = %v, want %v", texts, want)
-				break
-			}
-		}
+		assertMessages(t, (*get)(), "system:sys", "user:example in", "model:example out", "user:now answer")
 	})
 }
 

@@ -429,12 +429,12 @@ func (p *prompt) resolveHistory(ctx context.Context, execOpts *promptExecutionOp
 // buildRequest prepares a [GenerateActionOptions] based on the prompt,
 // using the input variables and other information in the [prompt].
 func (p *prompt) buildRequest(ctx context.Context, input any) (*GenerateActionOptions, error) {
-	// Template variables are only needed by WithSystem/WithPrompt text;
-	// content functions receive the raw input, so skip the conversion when
-	// the prompt has no template text.
+	// Template variables are only needed by the text options; content
+	// functions receive the raw input, so skip the conversion when the prompt
+	// has no template text.
 	var m map[string]any
 	var err error
-	if p.SystemText != nil || p.PromptText != nil {
+	if p.SystemText != nil || p.PromptText != nil || p.MessagesText != nil {
 		m, err = buildVariables(input)
 		if err != nil {
 			return nil, err
@@ -448,7 +448,7 @@ func (p *prompt) buildRequest(ctx context.Context, input any) (*GenerateActionOp
 	if err != nil {
 		return nil, err
 	}
-	messages, err = renderMessages(ctx, p.promptOptions, messages, input)
+	messages, err = renderMessages(ctx, p.promptOptions, messages, m, input, dp)
 	if err != nil {
 		return nil, err
 	}
@@ -519,6 +519,11 @@ func (p *prompt) buildRequest(ctx context.Context, input any) (*GenerateActionOp
 // the input. Content from [WithSystemFn] or [WithSystemPartsFn] is used
 // verbatim: the function already produced its final content, so compiling it
 // would reinterpret computed text (and any user data in it) as a template.
+//
+// The template fills one message. A {{role}} block that splits it into several
+// is an error rather than a silent reinterpretation of the slot, since this
+// message is the system preamble and has to stay one system message ahead of
+// the conversation. Use [WithMessagesTemplate] to write several turns.
 func renderSystemPrompt(ctx context.Context, opts promptOptions, messages []*Message, input map[string]any, raw any, dp *dotprompt.Dotprompt) ([]*Message, error) {
 	if opts.SystemFn != nil {
 		parts, err := opts.SystemFn(ctx, raw)
@@ -535,19 +540,28 @@ func renderSystemPrompt(ctx context.Context, opts promptOptions, messages []*Mes
 		return messages, nil
 	}
 
-	renderedMessages, err := renderPrompt(ctx, opts, *opts.SystemText, input, dp)
+	rendered, err := renderSingleMessage(ctx, opts, *opts.SystemText, input, dp, "WithSystem")
 	if err != nil {
 		return nil, err
 	}
+	rendered.Role = RoleSystem
 
-	for _, m := range renderedMessages {
-		if m.Role == "" || (len(renderedMessages) == 1 && m.Role == RoleUser) {
-			m.Role = RoleSystem
-		}
-		messages = append(messages, m)
+	return append(messages, rendered), nil
+}
+
+// renderSingleMessage renders template text that is expected to fill exactly
+// one message, naming option in the error when it does not.
+func renderSingleMessage(ctx context.Context, opts promptOptions, text string, input map[string]any, dp *dotprompt.Dotprompt, option string) (*Message, error) {
+	rendered, err := renderPrompt(ctx, opts, text, input, nil, dp)
+	if err != nil {
+		return nil, err
 	}
-
-	return messages, nil
+	if len(rendered) != 1 {
+		return nil, core.NewError(core.INVALID_ARGUMENT,
+			"%s produced %d messages, want 1: its template fills a single message, so use WithMessagesTemplate for a multi-turn template",
+			option, len(rendered))
+	}
+	return rendered[0], nil
 }
 
 // renderUserPrompt renders a user prompt message.
@@ -555,6 +569,10 @@ func renderSystemPrompt(ctx context.Context, opts promptOptions, messages []*Mes
 // Template text from [WithPrompt] is compiled as a dotprompt template against
 // the input. Content from [WithPromptFn] or [WithPromptPartsFn] is used
 // verbatim, for the same reason as in [renderSystemPrompt].
+//
+// As with [renderSystemPrompt], the template fills exactly one message. This
+// one is the final user turn, so a template that produced several would place
+// content after it.
 func renderUserPrompt(ctx context.Context, opts promptOptions, messages []*Message, input map[string]any, raw any, dp *dotprompt.Dotprompt) ([]*Message, error) {
 	if opts.PromptFn != nil {
 		parts, err := opts.PromptFn(ctx, raw)
@@ -571,37 +589,33 @@ func renderUserPrompt(ctx context.Context, opts promptOptions, messages []*Messa
 		return messages, nil
 	}
 
-	renderedMessages, err := renderPrompt(ctx, opts, *opts.PromptText, input, dp)
+	rendered, err := renderSingleMessage(ctx, opts, *opts.PromptText, input, dp, "WithPrompt")
 	if err != nil {
 		return nil, err
 	}
+	rendered.Role = RoleUser
 
-	for _, m := range renderedMessages {
-		if m.Role == "" || (len(renderedMessages) == 1 && m.Role != RoleUser) {
-			m.Role = RoleUser
-		}
-		messages = append(messages, m)
-	}
-
-	return messages, nil
+	return append(messages, rendered), nil
 }
 
 // renderMessages appends the messages that sit between the system and user
-// prompts: the history supplied at execution time spliced in after any
-// leading system messages, followed by the remaining messages the prompt
-// declares.
+// prompts.
 //
-// Messages from both [WithMessages] and [WithMessagesFn] are used verbatim, so
+// A prompt that declares its own conversation owns the messages supplied at
+// execution time, because only it knows where its few-shot examples end and a
+// real conversation begins. Each form has a way to place them:
+// [WithMessagesTemplate] renders them at {{history}}, or before its final user
+// message when the template does not say; [WithMessagesFn] reads them from
+// [HistoryFromContext]. A prompt that declares nothing gets them here, in the
+// middle, which is where the caller of a system-and-prompt prompt expects a
+// conversation to go.
+//
+// Values from [WithMessages] and [WithMessagesFn] are used verbatim, so
 // conversation history containing literal braces passes through untouched.
-//
-// [WithMessagesFn] also takes over the history: its result is the whole middle
-// of the conversation, and the function reads the caller's messages through
-// [HistoryFromContext] to decide what becomes of them. That is what allows a
-// prompt to summarize or truncate history instead of only prepending to it. The
-// JS SDK drops the caller's messages outright when a prompt declares static
-// messages; here they are still spliced in, so adding messages to a prompt
-// never silently discards a caller's conversation.
-func renderMessages(ctx context.Context, opts promptOptions, messages []*Message, raw any) ([]*Message, error) {
+// Only [WithMessagesTemplate] text is compiled.
+func renderMessages(ctx context.Context, opts promptOptions, messages []*Message, input map[string]any, raw any, dp *dotprompt.Dotprompt) ([]*Message, error) {
+	history := HistoryFromContext(ctx)
+
 	if opts.MessagesFn != nil {
 		msgs, err := opts.MessagesFn(ctx, raw)
 		if err != nil {
@@ -610,22 +624,22 @@ func renderMessages(ctx context.Context, opts promptOptions, messages []*Message
 		return appendMessageClones(messages, msgs), nil
 	}
 
-	messages = appendMessageClones(messages, opts.Messages)
-
-	// History goes after any leading system messages, wherever they came
-	// from: WithSystem produces one ahead of this call, and a prompt that
-	// declares its persona as the first message of WithMessages is entitled
-	// to the same treatment. Providers commonly require system-first, so
-	// splicing history above such a message would demote it to a normal turn.
-	if history := HistoryFromContext(ctx); len(history) > 0 {
-		idx := 0
-		for idx < len(messages) && messages[idx].Role == RoleSystem {
-			idx++
+	if opts.MessagesText != nil {
+		rendered, err := renderPrompt(ctx, opts, *opts.MessagesText, input, history, dp)
+		if err != nil {
+			return nil, err
 		}
-		messages = slices.Insert(messages, idx, appendMessageClones(nil, history)...)
+		// Already fresh messages built by the renderer, so no clone is needed
+		// for them; the history dotprompt spliced in is not, and is cloned by
+		// renderPrompt before it goes downstream.
+		return append(messages, rendered...), nil
 	}
 
-	return messages, nil
+	if len(opts.Messages) > 0 {
+		return appendMessageClones(messages, opts.Messages), nil
+	}
+
+	return appendMessageClones(messages, history), nil
 }
 
 // appendMessageClones appends a clone of each message in src to dst.
@@ -635,13 +649,12 @@ func renderMessages(ctx context.Context, opts promptOptions, messages []*Message
 // dotprompt template. These messages are overwhelmingly conversation history
 // holding user-authored text, so compiling them made any literal brace a hard
 // parse error and turned remote content, such as prompt messages fetched from
-// an MCP server, into a template-injection surface. The JS SDK compiles only
-// the string form of messages and passes a MessageData[] through untouched;
-// Go has no string form of messages, so values here are always verbatim.
-// Callers that want variables in message text can interpolate it themselves,
-// use [WithMessagesFn], which receives the typed input, or write the turns as
-// a multi-role template in [WithPrompt], where each {{role}} block produces a
-// message of its own. That covers what the JS string form expresses.
+// an MCP server, into a template-injection surface. This matches the JS SDK,
+// which compiles only the string form of messages and passes a MessageData[]
+// through untouched. Callers that want variables in message text can
+// interpolate it themselves, use [WithMessagesFn], which receives the typed
+// input, or write the turns with [WithMessagesTemplate], the string form,
+// where each {{role}} block produces a message of its own.
 //
 // The clones matter because later stages mutate messages in place:
 // injectInstructions appends an output-instruction part to its target
@@ -660,14 +673,19 @@ func appendMessageClones(dst []*Message, src []*Message) []*Message {
 	return dst
 }
 
-// renderPrompt renders a prompt template using dotprompt functionalities
-func renderPrompt(ctx context.Context, opts promptOptions, templateText string, input map[string]any, dp *dotprompt.Dotprompt) ([]*Message, error) {
+// renderPrompt renders a prompt template using dotprompt functionalities.
+//
+// history is the conversation the template may place, which dotprompt renders
+// at {{history}} and otherwise inserts before the template's final user
+// message. Only the conversation slot passes it: the system and user prompt
+// slots each fill a single message, so history has no place inside them.
+func renderPrompt(ctx context.Context, opts promptOptions, templateText string, input map[string]any, history []*Message, dp *dotprompt.Dotprompt) ([]*Message, error) {
 	renderedFunc, err := dp.Compile(templateText, &dotprompt.PromptMetadata{})
 	if err != nil {
 		return nil, err
 	}
 
-	return renderDotpromptToMessages(ctx, renderedFunc, input, &dotprompt.PromptMetadata{
+	return renderDotpromptToMessages(ctx, renderedFunc, input, history, &dotprompt.PromptMetadata{
 		Input: dotprompt.PromptMetadataInput{
 			Default: opts.DefaultInput,
 		},
@@ -675,7 +693,7 @@ func renderPrompt(ctx context.Context, opts promptOptions, templateText string, 
 }
 
 // renderDotpromptToMessages executes a dotprompt prompt function and converts the result to a slice of messages
-func renderDotpromptToMessages(ctx context.Context, promptFn dotprompt.PromptFunction, input map[string]any, additionalMetadata *dotprompt.PromptMetadata) ([]*Message, error) {
+func renderDotpromptToMessages(ctx context.Context, promptFn dotprompt.PromptFunction, input map[string]any, history []*Message, additionalMetadata *dotprompt.PromptMetadata) ([]*Message, error) {
 	// Prepare the context for rendering
 	templateContext := map[string]any{}
 	actionCtx := core.FromContext(ctx)
@@ -688,15 +706,26 @@ func renderDotpromptToMessages(ctx context.Context, promptFn dotprompt.PromptFun
 
 	// Call the prompt function with the input and context
 	rendered, err := promptFn(&dotprompt.DataArgument{
-		Input:   input,
-		Context: templateContext,
+		Input:    input,
+		Messages: toDotpromptMessages(history),
+		Context:  templateContext,
 	}, additionalMetadata)
 	if err != nil {
 		return nil, fmt.Errorf("failed to render prompt: %w", err)
 	}
 
 	convertedMessages := []*Message{}
+	historyIdx := 0
 	for _, message := range rendered.Messages {
+		// Dotprompt marks the messages it spliced in for {{history}}. Restore
+		// the originals rather than converting the stand-ins back: a message
+		// carries kinds dotprompt has no representation for, such as tool
+		// requests and resources, so a round trip through it would drop them.
+		if message.Metadata["purpose"] == "history" && historyIdx < len(history) {
+			convertedMessages = append(convertedMessages, history[historyIdx].Clone())
+			historyIdx++
+			continue
+		}
 		parts, err := convertToPartPointers(message.Content)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert parts: %w", err)
@@ -709,6 +738,41 @@ func renderDotpromptToMessages(ctx context.Context, promptFn dotprompt.PromptFun
 	}
 
 	return convertedMessages, nil
+}
+
+// toDotpromptMessages converts history into the messages dotprompt places for
+// {{history}}.
+//
+// Only the roles have to be faithful. The content is a stand-in, since
+// renderDotpromptToMessages restores each original message once dotprompt has
+// decided where it goes, which is what keeps part kinds dotprompt cannot
+// represent from being lost.
+//
+// The stand-ins are marked as history on the way in. Dotprompt marks them
+// itself when the template places them at {{history}}, but not when it inserts
+// them before the final user message, and the restore needs to recognize them
+// either way.
+func toDotpromptMessages(history []*Message) []dotprompt.Message {
+	if len(history) == 0 {
+		return nil
+	}
+	msgs := make([]dotprompt.Message, 0, len(history))
+	for _, m := range history {
+		content := make([]dotprompt.Part, 0, len(m.Content))
+		for _, p := range m.Content {
+			text := ""
+			if p.IsText() {
+				text = p.Text
+			}
+			content = append(content, &dotprompt.TextPart{Text: text})
+		}
+		msgs = append(msgs, dotprompt.Message{
+			Role:        dotprompt.Role(m.Role),
+			Content:     content,
+			HasMetadata: dotprompt.HasMetadata{Metadata: map[string]any{"purpose": "history"}},
+		})
+	}
+	return msgs
 }
 
 // convertToPartPointers converts []dotprompt.Part to []*Part
@@ -911,7 +975,7 @@ func LoadPromptFromSource(r api.Registry, source, name, namespace string) (Promp
 
 	key := promptKey(name, variant, namespace)
 
-	prompt := DefinePrompt(r, key, opts, WithPrompt(parsedPrompt.Template))
+	prompt := DefinePrompt(r, key, opts, WithMessagesTemplate(parsedPrompt.Template))
 
 	return prompt, nil
 }

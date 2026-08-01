@@ -62,13 +62,14 @@ func withPromptHistory(ctx context.Context, messages []*Message) context.Context
 //
 // It is meant to be called from a prompt's own content functions, where it is
 // the counterpart of the history argument the JS SDK hands to a messages
-// resolver. A prompt that uses [WithMessagesFn] takes responsibility for the
-// history: its messages are the whole middle of the conversation, so the
-// caller's messages are not appended on top and a function that wants them must
-// read them here and return them. This is what makes it possible to summarize,
-// truncate, or reorder history rather than only prepend to it. A prompt using
-// static [WithMessages] keeps the caller's history, which is spliced in after
-// any leading system messages and ahead of the prompt's remaining messages.
+// resolver. A prompt that declares its own conversation takes responsibility
+// for the history: its messages are the whole middle of the conversation, so
+// the caller's messages are not appended on top and a function that wants them
+// must read them here and return them. This is what makes it possible to
+// summarize, truncate, or reorder history rather than only prepend to it. The
+// other way to place them is [WithMessagesTemplate], whose template renders
+// them at {{history}}. A prompt that declares no messages of its own has the
+// caller's history used as the conversation directly.
 //
 // The returned slice is the caller's; treat it as read-only.
 func HistoryFromContext(ctx context.Context) []*Message {

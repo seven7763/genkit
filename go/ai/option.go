@@ -177,6 +177,7 @@ type commonGenOptions struct {
 	configOptions
 	Model              ModelArg          // Model to use.
 	Messages           []*Message        // Static messages. Used verbatim.
+	MessagesText       *string           // Template text for the conversation. Rendered as a dotprompt template.
 	MessagesFn         MessagesFn        // Function to generate messages. Its result is used verbatim.
 	Tools              []ToolRef         // References to tools to use.
 	Resources          []Resource        // Resources to be temporarily available during generation.
@@ -200,11 +201,12 @@ func (o *commonGenOptions) applyCommonGen(opts *commonGenOptions) error {
 		return err
 	}
 
-	if o.Messages != nil || o.MessagesFn != nil {
-		if opts.Messages != nil || opts.MessagesFn != nil {
-			return errors.New("cannot set messages more than once (either WithMessages or WithMessagesFn)")
+	if o.Messages != nil || o.MessagesText != nil || o.MessagesFn != nil {
+		if opts.Messages != nil || opts.MessagesText != nil || opts.MessagesFn != nil {
+			return errors.New("cannot set messages more than once (either WithMessages, WithMessagesTemplate, or WithMessagesFn)")
 		}
 		opts.Messages = o.Messages
+		opts.MessagesText = o.MessagesText
 		opts.MessagesFn = o.MessagesFn
 	}
 
@@ -289,9 +291,14 @@ func (o *commonGenOptions) applyGenerate(genOpts *generateOptions) error {
 // so history containing literal braces, such as a user asking about {{#if}},
 // passes through untouched. To build message text from a prompt's input, either
 // interpolate it before calling this or use [WithMessagesFn], which receives
-// the typed input. A prompt whose few-shot examples need the input rendered by
-// dotprompt belongs in a .prompt file, where {{role}} blocks express a
-// multi-turn template directly.
+// the typed input, or [WithMessagesTemplate] for a multi-turn dotprompt
+// template.
+//
+// Declaring the conversation makes the prompt responsible for the messages
+// passed to [Prompt.Execute]: they are not spliced in automatically, because
+// only the prompt knows where its examples end and a real conversation begins.
+// Use [WithMessagesTemplate] with {{history}} or [WithMessagesFn] with
+// [HistoryFromContext] to place them.
 func WithMessages(messages ...*Message) CommonGenOption {
 	if messages == nil {
 		// Normalize so that an explicit empty WithMessages() still counts as
@@ -299,6 +306,30 @@ func WithMessages(messages ...*Message) CommonGenOption {
 		messages = []*Message{}
 	}
 	return &commonGenOptions{Messages: messages}
+}
+
+// WithMessagesTemplate sets the conversation to a dotprompt template.
+// Optional args are applied to text with [fmt.Sprintf].
+//
+// This is the multi-turn form: each {{role "..."}} block in the text starts a
+// new message, so one template can express a system preamble, few-shot
+// examples, and the user turn. It is what a .prompt file's body compiles to.
+//
+// Messages passed to [Prompt.Execute] are available to the template as
+// {{history}}. Without an explicit {{history}}, they are inserted before the
+// final user message, so a template that ends with the user's turn keeps the
+// conversation in the right order.
+//
+// Unlike [WithMessages], the text here is compiled, so literal braces in it are
+// template syntax. Content that came from a user or from a remote source
+// belongs in [WithMessages] or [WithMessagesFn], which never compile it.
+func WithMessagesTemplate(text string, args ...any) CommonGenOption {
+	if len(args) > 0 {
+		// Assigning avoids a compile-time warning about non-constant text.
+		t := text
+		text = fmt.Sprintf(t, args...)
+	}
+	return &commonGenOptions{MessagesText: &text}
 }
 
 // WithMessagesFn sets the request messages to the result of the function.
@@ -314,8 +345,7 @@ func WithMessages(messages ...*Message) CommonGenOption {
 // The returned messages are the whole middle of the conversation, so messages
 // supplied at execution time are not appended on top of them. They are
 // available to the function instead via [HistoryFromContext], which lets it
-// decide how to weave them in. Static [WithMessages] keeps the simpler
-// behavior of having the caller's history spliced in automatically.
+// summarize, truncate, or reorder them rather than only prepend to them.
 func WithMessagesFn[In any](fn func(context.Context, In) ([]*Message, error)) CommonGenOption {
 	return &commonGenOptions{MessagesFn: coerceFn(fn)}
 }
