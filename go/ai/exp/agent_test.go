@@ -6884,10 +6884,13 @@ func TestPromptAgent_InlineMessages_DoesNotMutateSharedMetadata(t *testing.T) {
 	if _, ok := shared.Metadata[promptMessageKey]; ok {
 		t.Errorf("prompt message tag leaked into shared config message metadata: %v", shared.Metadata)
 	}
-	// The base message must still be filtered out of session history:
-	// 1 user message + 1 model reply = 2.
-	if got := len(response.State.Messages); got != 2 {
-		t.Errorf("expected 2 messages, got %d", got)
+	// The base message must still be filtered out of session history. This
+	// prompt declares its own conversation, so it owns the placement and
+	// never places the session's messages: what comes back is the reply
+	// alone. See TestPromptAgent_HistoryPlacement for the rule and the forms
+	// that do place it.
+	if got := len(response.State.Messages); got != 1 {
+		t.Errorf("expected 1 message, got %d", got)
 		for i, m := range response.State.Messages {
 			t.Logf("  msg[%d]: role=%s text=%s", i, m.Role, m.Text())
 		}

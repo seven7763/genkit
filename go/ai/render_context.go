@@ -54,6 +54,25 @@ func withPromptHistory(ctx context.Context, messages []*Message) context.Context
 	return promptHistoryKey.NewContext(ctx, messages)
 }
 
+// NewHistoryContext returns ctx carrying a conversation for the next
+// [Prompt.Render] call to place, and is what [HistoryFromContext] reads back.
+//
+// [Prompt.Execute] does this itself for the messages passed to it, so callers
+// of Execute never need this. It is for a caller that drives a prompt by hand,
+// pairing Render with [GenerateWithRequest] to keep control of the generate
+// call, and that still wants the prompt to decide where the conversation goes.
+// The agent runtime is the main example.
+//
+// Scope the returned context to the Render call. The generation itself should
+// run on the original context, so the conversation does not ride along into
+// tool handlers and prompts executed inside the generate loop.
+//
+// The messages are not copied. Render clones everything it places into the
+// request, so the originals are left untouched.
+func NewHistoryContext(ctx context.Context, messages []*Message) context.Context {
+	return withPromptHistory(ctx, messages)
+}
+
 // HistoryFromContext returns the conversation history passed to
 // [Prompt.Execute] via [WithMessages] or [WithMessagesFn], or nil if there is
 // none.
