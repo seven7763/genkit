@@ -282,11 +282,16 @@ func PromptWithMessageHistory(ctx context.Context, g *genkit.Genkit) {
 }
 
 func PromptWithExecuteOverrides(ctx context.Context, g *genkit.Genkit) {
-	// Define prompt with default settings.
+	// Define prompt with default settings. A prompt that declares a
+	// conversation of its own places the caller's messages: {{history}} is
+	// where the ones passed to Execute go. Written with WithMessages, the
+	// opening turn would be the whole conversation and the messages below
+	// would have nowhere to land.
 	helloPrompt := genkit.DefinePrompt(
 		g, "PromptWithExecuteOverrides",
 		ai.WithSystem("You are a helpful AI assistant named Walt."),
-		ai.WithMessages(ai.NewUserTextMessage("Hi, my name is Bob!")),
+		ai.WithMessagesTemplate(`{{role "user"}}Hi, my name is Bob!
+{{history}}`),
 	)
 
 	// Call the model and add additional messages from the user.
