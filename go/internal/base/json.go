@@ -220,11 +220,55 @@ func ConvertToExact[T any](v any) (T, error) {
 	if normalized == nil {
 		return zero, nil
 	}
-	result, ok := normalized.(T)
+	result, ok := asTarget[T](normalized)
 	if !ok {
 		return zero, fmt.Errorf("%w: got %T, want %T", ErrTypeMismatch, v, zero)
 	}
 	return result, nil
+}
+
+// asTarget converts an already-normalized dynamic value into T.
+//
+// A type assertion alone only matches the value form, so a pointer target such
+// as *map[string]any would miss and lose the normalization. The pointer chain
+// is allocated around the value instead.
+func asTarget[T any](v any) (T, bool) {
+	var zero T
+	if typed, ok := v.(T); ok {
+		return typed, true
+	}
+
+	dst := reflect.TypeFor[T]()
+	if dst.Kind() != reflect.Pointer {
+		return zero, false
+	}
+	val := reflect.ValueOf(v)
+	if !val.IsValid() {
+		return zero, false
+	}
+
+	depth := 0
+	elem := dst
+	for elem.Kind() == reflect.Pointer {
+		elem = elem.Elem()
+		depth++
+	}
+	if !val.Type().AssignableTo(elem) {
+		return zero, false
+	}
+
+	// Build from the element type rather than the value's own type, so that a
+	// *any target holds an interface rather than the concrete value.
+	cur := reflect.New(elem)
+	cur.Elem().Set(val)
+	for range depth - 1 {
+		p := reflect.New(cur.Type())
+		p.Elem().Set(cur)
+		cur = p
+	}
+
+	typed, ok := cur.Interface().(T)
+	return typed, ok
 }
 
 // structType reports whether t is a struct, or a pointer chain ending in one,
@@ -241,7 +285,16 @@ func structType(t reflect.Type) (reflect.Type, bool) {
 
 // dynamicType reports whether decoding JSON into t yields dynamically typed
 // values, so that t cannot on its own restore the Go types the source had.
+//
+// Pointers are followed, since a *map[string]any restores no more than the
+// map it points at.
 func dynamicType(t reflect.Type) bool {
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nil {
+		return false
+	}
 	switch t.Kind() {
 	case reflect.Interface:
 		return true

@@ -883,6 +883,24 @@ func TestStateFromContext(t *testing.T) {
 		}
 	})
 
+	// A session holding its state by pointer is handed over directly rather
+	// than routed through a JSON round trip.
+	t.Run("dereferences pointer state", func(t *testing.T) {
+		ctx := base.WithPromptState(context.Background(), func() any {
+			return &myState{Tier: "pro"}
+		})
+		got, ok, err := StateFromContext[myState](ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			t.Fatal("ok = false, want true")
+		}
+		if got.Tier != "pro" {
+			t.Errorf("Tier = %q, want %q", got.Tier, "pro")
+		}
+	})
+
 	t.Run("reachable from a content function", func(t *testing.T) {
 		_, p, get := capturePrompt(t, "stateFn",
 			WithPromptFn(func(ctx context.Context, _ any) (string, error) {

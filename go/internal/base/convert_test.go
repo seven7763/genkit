@@ -184,4 +184,37 @@ func TestConvertToExactKeepsIntegers(t *testing.T) {
 			t.Errorf("count = %d", got.Count)
 		}
 	})
+
+	// A pointer restores no more than what it points at, so it normalizes too.
+	// The value has to be built rather than asserted, since an assertion only
+	// matches the value form.
+	t.Run("pointer to a loose map", func(t *testing.T) {
+		got, err := ConvertToExact[*map[string]any](convSrc{Count: 1230000000})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got == nil {
+			t.Fatal("got nil")
+		}
+		if _, ok := (*got)["count"].(int64); !ok {
+			t.Errorf("count = %T(%v), want int64", (*got)["count"], (*got)["count"])
+		}
+	})
+
+	t.Run("pointer to any", func(t *testing.T) {
+		got, err := ConvertToExact[*any](convSrc{Count: 1230000000})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got == nil {
+			t.Fatal("got nil")
+		}
+		m, ok := (*got).(map[string]any)
+		if !ok {
+			t.Fatalf("*got = %T, want map[string]any", *got)
+		}
+		if _, ok := m["count"].(int64); !ok {
+			t.Errorf("count = %T(%v), want int64", m["count"], m["count"])
+		}
+	})
 }

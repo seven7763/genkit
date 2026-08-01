@@ -18,7 +18,6 @@ package ai
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/firebase/genkit/go/internal/base"
@@ -94,16 +93,9 @@ func StateFromContext[T any](ctx context.Context) (T, bool, error) {
 	if state == nil {
 		return zero, false, nil
 	}
-	if typed, ok := state.(T); ok {
-		return typed, true, nil
-	}
 
-	data, err := json.Marshal(state)
+	out, err := base.ConvertToExact[T](state)
 	if err != nil {
-		return zero, true, fmt.Errorf("ai.StateFromContext: cannot encode session state of type %T: %w", state, err)
-	}
-	var out T
-	if err := json.Unmarshal(data, &out); err != nil {
 		return zero, true, fmt.Errorf("ai.StateFromContext: cannot decode session state of type %T into %T: %w", state, zero, err)
 	}
 	return out, true, nil
