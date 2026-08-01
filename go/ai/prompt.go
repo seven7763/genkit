@@ -26,6 +26,7 @@ import (
 	"os"
 	"path"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -573,18 +574,36 @@ func renderSystemPrompt(ctx context.Context, opts promptOptions, messages []*Mes
 		return messages, nil
 	}
 
-	rendered, err := renderSingleMessage(ctx, opts, *opts.SystemText, input, dp, "WithSystem")
+	rendered, err := renderSingleMessage(ctx, opts, *opts.SystemText, input, dp, "WithSystem", RoleSystem)
 	if err != nil {
 		return nil, err
 	}
-	rendered.Role = RoleSystem
 
 	return append(messages, rendered), nil
 }
 
-// renderSingleMessage renders template text that is expected to fill exactly
-// one message, naming option in the error when it does not.
-func renderSingleMessage(ctx context.Context, opts promptOptions, text string, input map[string]any, dp *dotprompt.Dotprompt, option string) (*Message, error) {
+// roleMarkerPattern matches a {{role ...}} helper call in template source.
+// Checking the source rather than the rendered messages is what makes the check
+// exact: dotprompt starts every render as a user message, so a rendered user
+// role is indistinguishable from an explicit {{role "user"}}.
+var roleMarkerPattern = regexp.MustCompile(`\{\{~?\s*role\s`)
+
+// renderSingleMessage renders template text that fills exactly one message of
+// role want, naming option in the error when the template asks for anything
+// else.
+//
+// The role is the slot's, not the template's: [WithSystem] is the system
+// preamble and [WithPrompt] is the final user turn, and the surrounding
+// conversation is positioned against them. A {{role}} marker is therefore
+// either redundant or a contradiction, and in both cases the author means to
+// write turns, so it is refused rather than silently overridden.
+func renderSingleMessage(ctx context.Context, opts promptOptions, text string, input map[string]any, dp *dotprompt.Dotprompt, option string, want Role) (*Message, error) {
+	if roleMarkerPattern.MatchString(text) {
+		return nil, core.NewError(core.INVALID_ARGUMENT,
+			"%s contains a {{role}} marker: it fills a single %s message whose role is fixed, so use WithMessagesTemplate to write turns",
+			option, want)
+	}
+
 	rendered, err := renderPrompt(ctx, opts, text, input, nil, dp)
 	if err != nil {
 		return nil, err
@@ -594,6 +613,15 @@ func renderSingleMessage(ctx context.Context, opts promptOptions, text string, i
 			"%s produced %d messages, want 1: its template fills a single message, so use WithMessagesTemplate for a multi-turn template",
 			option, len(rendered))
 	}
+	if got := rendered[0].Role; got != want && got != RoleUser {
+		// Belt and braces for a marker the pattern did not catch: RoleUser is
+		// dotprompt's default and so carries no intent.
+		return nil, core.NewError(core.INVALID_ARGUMENT,
+			"%s produced a %s message, want %s: use WithMessagesTemplate to write turns with other roles",
+			option, got, want)
+	}
+
+	rendered[0].Role = want
 	return rendered[0], nil
 }
 
@@ -622,11 +650,10 @@ func renderUserPrompt(ctx context.Context, opts promptOptions, messages []*Messa
 		return messages, nil
 	}
 
-	rendered, err := renderSingleMessage(ctx, opts, *opts.PromptText, input, dp, "WithPrompt")
+	rendered, err := renderSingleMessage(ctx, opts, *opts.PromptText, input, dp, "WithPrompt", RoleUser)
 	if err != nil {
 		return nil, err
 	}
-	rendered.Role = RoleUser
 
 	return append(messages, rendered), nil
 }

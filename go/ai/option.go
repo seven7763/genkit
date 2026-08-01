@@ -614,6 +614,11 @@ func (o *promptingOptions) applyGenerate(opts *generateOptions) error {
 // When used with [DefinePrompt], the text is rendered as a dotprompt template
 // against the prompt's input, so it may reference input fields such as
 // {{name}}. args, if given, are applied with [fmt.Sprintf] first.
+//
+// The message is always a system message. A {{role}} marker in the text is an
+// error rather than a silent override, since it would either restate the role
+// or ask for one this slot cannot hold; [WithMessagesTemplate] is where turns
+// with their own roles belong.
 func WithSystem(text string, args ...any) PromptingOption {
 	if len(args) > 0 {
 		// Assigning avoids a compile-time warning about non-constant text.
@@ -664,6 +669,11 @@ func WithSystemPartsFn[In any](fn func(context.Context, In) ([]*Part, error)) Pr
 // When used with [DefinePrompt], the text is rendered as a dotprompt template
 // against the prompt's input, so it may reference input fields such as
 // {{name}}. args, if given, are applied with [fmt.Sprintf] first.
+//
+// The message is always a user message. A {{role}} marker in the text is an
+// error rather than a silent override, since it would either restate the role
+// or ask for one this slot cannot hold; [WithMessagesTemplate] is where turns
+// with their own roles belong.
 func WithPrompt(text string, args ...any) PromptingOption {
 	if len(args) > 0 {
 		// Assigning avoids a compile-time warning about non-constant text.

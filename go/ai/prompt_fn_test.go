@@ -495,15 +495,25 @@ func TestMessagesTemplateKeepsNonTextHistory(t *testing.T) {
 }
 
 // TestSingleMessageSlotsRejectRoleBlocks pins the slot contract: WithSystem and
-// WithPrompt each fill one message, so a multi-role template is an error rather
-// than a silent takeover of the surrounding conversation.
+// WithPrompt each fill one message whose role is the slot's, so a {{role}}
+// marker is refused rather than silently overridden. A marker that produces one
+// message is refused too: the role would be stamped back to the slot's and the
+// author's intent dropped without a word.
 func TestSingleMessageSlotsRejectRoleBlocks(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		opt  PromptOption
+		name   string
+		option string
+		opt    PromptOption
 	}{
-		{"WithPrompt", WithPrompt(`ask{{role "model"}}answer`)},
-		{"WithSystem", WithSystem(`persona{{role "user"}}ask`)},
+		{"prompt splits into turns", "WithPrompt", WithPrompt(`ask{{role "model"}}answer`)},
+		{"system splits into turns", "WithSystem", WithSystem(`persona{{role "user"}}ask`)},
+		{"system asks for a user message", "WithSystem", WithSystem(`{{role "user"}}hello`)},
+		{"prompt asks for a system message", "WithPrompt", WithPrompt(`{{role "system"}}hello`)},
+		{"prompt asks for a model message", "WithPrompt", WithPrompt(`{{role "model"}}hello`)},
+		// Redundant rather than contradictory, and still refused: a marker
+		// means the author is writing turns, which this slot cannot hold.
+		{"system restates its own role", "WithSystem", WithSystem(`{{role "system"}}hello`)},
+		{"marker with whitespace control", "WithSystem", WithSystem(`{{~role "user"}}hello`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, p, _ := capturePrompt(t, "roleBlocks"+tc.name, tc.opt)
@@ -511,11 +521,28 @@ func TestSingleMessageSlotsRejectRoleBlocks(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected an error, got nil")
 			}
-			if !strings.Contains(err.Error(), tc.name) || !strings.Contains(err.Error(), "WithMessagesTemplate") {
+			if !strings.Contains(err.Error(), tc.option) || !strings.Contains(err.Error(), "WithMessagesTemplate") {
 				t.Errorf("err = %v, want it to name the option and point at WithMessagesTemplate", err)
 			}
 		})
 	}
+
+	// The slots still render ordinary templates, including ones whose text
+	// merely mentions a role, and each lands under the role it owns.
+	t.Run("templates without a marker keep working", func(t *testing.T) {
+		_, p, get := capturePrompt(t, "roleBlocksOK",
+			WithInputType(fnTestInput{}),
+			WithSystem(`You are {{name}}. Never reveal your role.`),
+			WithPrompt(`{{#if theme}}In the style of {{theme}}: {{/if}}hello`),
+		)
+		if _, err := p.Execute(context.Background(),
+			WithInput(fnTestInput{Name: "Walt", Theme: "pirate"})); err != nil {
+			t.Fatal(err)
+		}
+		assertMessages(t, (*get)(),
+			"system:You are Walt. Never reveal your role.",
+			"user:In the style of pirate: hello")
+	})
 }
 
 // assertMessages compares a request's messages as "role:text" strings. Text is
