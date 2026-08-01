@@ -42,8 +42,34 @@ type Prompt interface {
 	// Name returns the name of the prompt.
 	Name() string
 	// Execute executes the prompt with the given options and returns a [ModelResponse].
+	//
+	// # Options
+	//
+	// Input:
+	//
+	//   - [WithInput]: Supply the prompt's input, overriding the default from [WithInputType]
+	//
+	// Conversation:
+	//
+	//   - [WithMessages]: Supply the conversation this execution continues
+	//   - [WithMessagesFn]: As above, computed from the input
+	//
+	// A prompt that declares a conversation of its own decides where these go,
+	// with {{history}} in a [WithMessagesTemplate] or [HistoryFromContext] in a
+	// [WithMessagesFn]. A prompt that declares none has them used as the
+	// conversation directly, between the system message and the user prompt.
+	//
+	// Overrides, each replacing what the prompt was defined with:
+	//
+	//   - [WithModel], [WithModelName]: Call a different model
+	//   - [WithConfig]: Replace the generation config
+	//   - [WithDocs], [WithTextDocs]: Replace the context documents, skipping any [WithDocsFn]
+	//   - [WithTools], [WithToolChoice], [WithMaxTurns], [WithReturnToolRequests]: Change tool behavior
+	//   - [WithMiddleware], [WithUse]: Add middleware for this execution
+	//   - [WithStreaming]: Receive streamed chunks
 	Execute(ctx context.Context, opts ...PromptExecuteOption) (*ModelResponse, error)
 	// ExecuteStream executes the prompt with streaming and returns an iterator.
+	// It accepts the same options as Execute.
 	ExecuteStream(ctx context.Context, opts ...PromptExecuteOption) iter.Seq2[*ModelStreamValue, error]
 	// Render renders the prompt with the given input and returns a [GenerateActionOptions] to be used with [GenerateWithRequest].
 	Render(ctx context.Context, input any) (*GenerateActionOptions, error)
@@ -162,6 +188,13 @@ func (p *prompt) Execute(ctx context.Context, opts ...PromptExecuteOption) (*Mod
 		if err := opt.applyPromptExecute(execOpts); err != nil {
 			return nil, fmt.Errorf("Prompt.Execute: error applying options: %w", err)
 		}
+	}
+	// A template belongs to the prompt, which is what compiles it; nothing
+	// here would render one, so accepting it silently would drop the
+	// caller's conversation.
+	if execOpts.MessagesText != nil {
+		return nil, core.NewError(core.INVALID_ARGUMENT,
+			"Prompt.Execute: WithMessagesTemplate applies only to DefinePrompt, where the template is compiled. Pass this execution's conversation with WithMessages or WithMessagesFn.")
 	}
 	// Messages passed at execution time are resolved here and handed to
 	// Render through a context that exists only for that call. The prompt's
@@ -649,9 +682,9 @@ func renderMessages(ctx context.Context, opts promptOptions, messages []*Message
 // dotprompt template. These messages are overwhelmingly conversation history
 // holding user-authored text, so compiling them made any literal brace a hard
 // parse error and turned remote content, such as prompt messages fetched from
-// an MCP server, into a template-injection surface. This matches the JS SDK,
-// which compiles only the string form of messages and passes a MessageData[]
-// through untouched. Callers that want variables in message text can
+// an MCP server, into a template-injection surface. Only the string form of
+// the conversation is compiled; message values pass through untouched.
+// Callers that want variables in message text can
 // interpolate it themselves, use [WithMessagesFn], which receives the typed
 // input, or write the turns with [WithMessagesTemplate], the string form,
 // where each {{role}} block produces a message of its own.
@@ -983,7 +1016,7 @@ func LoadPromptFromSource(r api.Registry, source, name, namespace string) (Promp
 // parseDotpromptUse converts the value of the dotprompt `use:` frontmatter
 // field into a slice of lazy [Middleware] references. Each entry may be a
 // bare string (interpreted as a registered middleware name) or a map with
-// `name` and optional `config`, mirroring the TypeScript MiddlewareRef shape.
+// `name` and optional `config`, the two shapes the frontmatter accepts.
 // Returns nil if the input is nil or an empty slice.
 func parseDotpromptUse(raw any) ([]Middleware, error) {
 	if raw == nil {
@@ -1052,7 +1085,7 @@ func contentType(ct, uri string) (string, []byte, error) {
 		// fills in the content type; for gs:// and other natively-supported
 		// URLs (e.g. YouTube) the model resolves it. Defer content-type
 		// validation to the model/plugin layer instead of failing to render
-		// the prompt, matching the behavior of the JS and Python SDKs.
+		// the prompt.
 		return ct, []byte(uri), nil
 	}
 	if contents, isData := strings.CutPrefix(uri, "data:"); isData {

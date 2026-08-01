@@ -323,6 +323,11 @@ func WithMessages(messages ...*Message) CommonGenOption {
 // Unlike [WithMessages], the text here is compiled, so literal braces in it are
 // template syntax. Content that came from a user or from a remote source
 // belongs in [WithMessages] or [WithMessagesFn], which never compile it.
+//
+// The template belongs to the prompt, so this applies to [DefinePrompt] and
+// [Generate] only. Passing it to [Prompt.Execute] is an error: use
+// [WithMessages] or [WithMessagesFn] there to supply the conversation the
+// prompt's own template will place.
 func WithMessagesTemplate(text string, args ...any) CommonGenOption {
 	if len(args) > 0 {
 		// Assigning avoids a compile-time warning about non-constant text.
@@ -555,8 +560,8 @@ func WithMetadata(metadata map[string]any) PromptOption {
 //
 // Each slot holds either template text or a content function, never both. Text
 // is rendered as a dotprompt template against the prompt's input; a function's
-// result is used verbatim, matching the JS SDK where only the string form of
-// system/prompt is compiled.
+// result is used verbatim, since only text the prompt author wrote is
+// compiled.
 type promptingOptions struct {
 	SystemText *string // Template text for the system prompt.
 	SystemFn   PartsFn // Function returning system prompt content.

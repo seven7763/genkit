@@ -849,6 +849,22 @@ func TestHistoryFromContext(t *testing.T) {
 	})
 }
 
+// TestExecuteRejectsMessagesTemplate pins that a template passed at execution
+// time is refused rather than silently dropped: nothing on that path compiles
+// one, so accepting it would lose the caller's conversation.
+func TestExecuteRejectsMessagesTemplate(t *testing.T) {
+	_, p, _ := capturePrompt(t, "execTemplate", WithSystem("sys"), WithPrompt("ask"))
+
+	_, err := p.Execute(context.Background(),
+		WithMessagesTemplate(`{{role "user"}}dropped on the floor`))
+	if err == nil {
+		t.Fatal("expected an error, got nil")
+	}
+	if !strings.Contains(err.Error(), "WithMessagesTemplate") || !strings.Contains(err.Error(), "WithMessages") {
+		t.Errorf("err = %v, want it to name the option and the alternative", err)
+	}
+}
+
 // TestContentFnErrorPropagates makes sure a coercion failure surfaces as an
 // error rather than a panic, which is what the old type assertions produced.
 func TestContentFnErrorPropagates(t *testing.T) {
