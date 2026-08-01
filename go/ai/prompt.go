@@ -637,9 +637,11 @@ func renderMessages(ctx context.Context, opts promptOptions, messages []*Message
 // parse error and turned remote content, such as prompt messages fetched from
 // an MCP server, into a template-injection surface. The JS SDK compiles only
 // the string form of messages and passes a MessageData[] through untouched;
-// Go has no string form, so values are always verbatim. Callers that want
-// variables in message text can interpolate it themselves or use
-// [WithMessagesFn], which receives the typed input.
+// Go has no string form of messages, so values here are always verbatim.
+// Callers that want variables in message text can interpolate it themselves,
+// use [WithMessagesFn], which receives the typed input, or write the turns as
+// a multi-role template in [WithPrompt], where each {{role}} block produces a
+// message of its own. That covers what the JS string form expresses.
 //
 // The clones matter because later stages mutate messages in place:
 // injectInstructions appends an output-instruction part to its target
