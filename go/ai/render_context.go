@@ -18,7 +18,6 @@ package ai
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/firebase/genkit/go/internal/base"
 )
@@ -60,8 +59,8 @@ func withPromptHistory(ctx context.Context, messages []*Message) context.Context
 // none.
 //
 // It is meant to be called from a prompt's own content functions, where it is
-// the counterpart of the history argument the JS SDK hands to a messages
-// resolver. A prompt that declares its own conversation takes responsibility
+// the function-form counterpart of {{history}}. A prompt that declares its own
+// conversation takes responsibility
 // for the history: its messages are the whole middle of the conversation, so
 // the caller's messages are not appended on top and a function that wants them
 // must read them here and return them. This is what makes it possible to
@@ -73,30 +72,4 @@ func withPromptHistory(ctx context.Context, messages []*Message) context.Context
 // The returned slice is the caller's; treat it as read-only.
 func HistoryFromContext(ctx context.Context) []*Message {
 	return promptHistoryKey.FromContext(ctx)
-}
-
-// StateFromContext returns the session state attached to ctx, decoded into T.
-//
-// This is the same state that prompt templates reach as {{@state}}, made
-// available to content functions such as [WithPromptFn]. It reports false when
-// no state is attached, which is the case for any prompt rendered outside a
-// session.
-//
-// State travels as JSON, so T needs to describe the shape the session stores
-// rather than be its exact Go type. Code that already knows the session's
-// concrete state type can use exp.SessionFromContext instead and skip the
-// round trip.
-func StateFromContext[T any](ctx context.Context) (T, bool, error) {
-	var zero T
-
-	state := base.PromptStateFromContext(ctx)
-	if state == nil {
-		return zero, false, nil
-	}
-
-	out, err := base.ConvertToExact[T](state)
-	if err != nil {
-		return zero, true, fmt.Errorf("ai.StateFromContext: cannot decode session state of type %T into %T: %w", state, zero, err)
-	}
-	return out, true, nil
 }

@@ -24,7 +24,6 @@ import (
 	"testing"
 
 	"github.com/firebase/genkit/go/core/api"
-	"github.com/firebase/genkit/go/internal/base"
 )
 
 type fnTestInput struct {
@@ -497,7 +496,7 @@ func TestMessagesTemplateKeepsNonTextHistory(t *testing.T) {
 
 // TestSingleMessageSlotsRejectRoleBlocks pins the slot contract: WithSystem and
 // WithPrompt each fill one message, so a multi-role template is an error rather
-// than a silent takeover of the surrounding conversation. JS throws here too.
+// than a silent takeover of the surrounding conversation.
 func TestSingleMessageSlotsRejectRoleBlocks(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -705,7 +704,7 @@ func TestPartsFnMultimodal(t *testing.T) {
 }
 
 // TestWithDocsFn covers input-dependent document selection at prompt definition
-// time, the Go counterpart of the JS docs resolver.
+// time, the hook for retrieval that depends on the input.
 func TestWithDocsFn(t *testing.T) {
 	r := newTestRegistry(t)
 	var captured *ModelRequest
@@ -834,9 +833,9 @@ func TestHistoryFromContext(t *testing.T) {
 		}
 	})
 
-	// A prompt that declares static messages owns the conversation, matching
-	// JS: its examples are not a place to splice a caller's history into, and
-	// the forms that can place it are the template and the function.
+	// A prompt that declares static messages owns the conversation: its
+	// examples are not a place to splice a caller's history into, and the
+	// forms that can place it are the template and the function.
 	t.Run("static prompt messages own the conversation", func(t *testing.T) {
 		_, p, get := capturePrompt(t, "historyPlusStatic",
 			WithSystem("sys"),
@@ -847,83 +846,6 @@ func TestHistoryFromContext(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertMessages(t, (*get)(), "system:sys", "user:example in", "model:example out", "user:now answer")
-	})
-}
-
-// TestStateFromContext covers the accessor that exposes session state to
-// content functions, the counterpart of {{@state}} in templates.
-func TestStateFromContext(t *testing.T) {
-	type myState struct {
-		Tier string `json:"tier"`
-	}
-
-	t.Run("decodes attached state", func(t *testing.T) {
-		ctx := base.WithPromptState(context.Background(), func() any {
-			return map[string]any{"tier": "pro"}
-		})
-		got, ok, err := StateFromContext[myState](ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !ok {
-			t.Fatal("ok = false, want true")
-		}
-		if got.Tier != "pro" {
-			t.Errorf("Tier = %q, want %q", got.Tier, "pro")
-		}
-	})
-
-	t.Run("reports absence", func(t *testing.T) {
-		_, ok, err := StateFromContext[myState](context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ok {
-			t.Error("ok = true, want false when no state is attached")
-		}
-	})
-
-	// A session holding its state by pointer is handed over directly rather
-	// than routed through a JSON round trip.
-	t.Run("dereferences pointer state", func(t *testing.T) {
-		ctx := base.WithPromptState(context.Background(), func() any {
-			return &myState{Tier: "pro"}
-		})
-		got, ok, err := StateFromContext[myState](ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !ok {
-			t.Fatal("ok = false, want true")
-		}
-		if got.Tier != "pro" {
-			t.Errorf("Tier = %q, want %q", got.Tier, "pro")
-		}
-	})
-
-	t.Run("reachable from a content function", func(t *testing.T) {
-		_, p, get := capturePrompt(t, "stateFn",
-			WithPromptFn(func(ctx context.Context, _ any) (string, error) {
-				state, ok, err := StateFromContext[myState](ctx)
-				if err != nil {
-					return "", err
-				}
-				if !ok {
-					return "anonymous", nil
-				}
-				return "tier " + state.Tier, nil
-			}),
-		)
-		ctx := base.WithPromptState(context.Background(), func() any {
-			return map[string]any{"tier": "enterprise"}
-		})
-		if _, err := p.Execute(ctx); err != nil {
-			t.Fatal(err)
-		}
-		req := (*get)()
-		if got, want := req.Messages[0].Text(), "tier enterprise"; got != want {
-			t.Errorf("user text = %q, want %q", got, want)
-		}
 	})
 }
 
@@ -974,10 +896,9 @@ func findMessageText(t *testing.T, msgs []*Message, want string) *Message {
 // TestStaticMessagesAreVerbatim covers the divergence that made conversation
 // history unusable: text given to [WithMessages] used to be compiled as a
 // dotprompt template, so a user asking about handlebars turned into a parse
-// error rather than a request. The JS SDK compiles only the string form of
-// messages and passes a MessageData[] through untouched, and the Generate path
-// here never templated messages either, so the prompt path was alone in doing
-// it.
+// error rather than a request. Only the string form of the conversation is
+// compiled, and the Generate path never templated messages either, so the
+// prompt path was alone in doing it.
 func TestStaticMessagesAreVerbatim(t *testing.T) {
 	const handlebars = "how do I write {{#if x}} in handlebars?"
 

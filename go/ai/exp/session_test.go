@@ -76,3 +76,56 @@ func TestPromptStateNilWithoutSession(t *testing.T) {
 		t.Errorf("PromptStateFromContext() = %#v, want nil", got)
 	}
 }
+
+// TestStateFromContext covers decoding the session's custom state into a shape
+// the caller names, which is how a prompt's content functions reach the same
+// values templates get as {{@state}}.
+func TestStateFromContext(t *testing.T) {
+	type myState struct {
+		Tier string `json:"tier"`
+	}
+
+	t.Run("decodes attached state", func(t *testing.T) {
+		ctx := base.WithPromptState(context.Background(), func() any {
+			return map[string]any{"tier": "pro"}
+		})
+		got, ok, err := StateFromContext[myState](ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			t.Fatal("ok = false, want true")
+		}
+		if got.Tier != "pro" {
+			t.Errorf("Tier = %q, want %q", got.Tier, "pro")
+		}
+	})
+
+	t.Run("reports absence", func(t *testing.T) {
+		_, ok, err := StateFromContext[myState](context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			t.Error("ok = true, want false when no state is attached")
+		}
+	})
+
+	// A session holding its state by pointer is handed over directly rather
+	// than routed through a JSON round trip.
+	t.Run("dereferences pointer state", func(t *testing.T) {
+		ctx := base.WithPromptState(context.Background(), func() any {
+			return &myState{Tier: "pro"}
+		})
+		got, ok, err := StateFromContext[myState](ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			t.Fatal("ok = false, want true")
+		}
+		if got.Tier != "pro" {
+			t.Errorf("Tier = %q, want %q", got.Tier, "pro")
+		}
+	})
+}
