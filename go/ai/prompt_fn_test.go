@@ -129,6 +129,67 @@ func TestContentFnInputTypeAcrossCallPaths(t *testing.T) {
 	})
 }
 
+// TestContentFnLooseInputKeepsSchemaTypes extends the guarantee above from the
+// declared type to the Go types inside it. A loosely typed input cannot restore
+// integer-ness from JSON on its own, so without normalization the same field
+// arrived as an int64 over the wire and a float64 in process.
+func TestContentFnLooseInputKeepsSchemaTypes(t *testing.T) {
+	type counted struct {
+		Count int64  `json:"count"`
+		Name  string `json:"name"`
+	}
+
+	r := newTestRegistry(t)
+	m := defineFakeModel(t, r, fakeModelConfig{name: "test/looseInput"})
+
+	var seen []any
+	p := DefinePrompt(r, "looseInput",
+		WithModel(m),
+		WithInputType(counted{Count: 7}),
+		WithPromptFn(func(ctx context.Context, in map[string]any) (string, error) {
+			seen = append(seen, in["count"])
+			return "hi", nil
+		}),
+	)
+
+	ctx := context.Background()
+	const want = int64(1230000000)
+
+	t.Run("typed Go value", func(t *testing.T) {
+		seen = nil
+		if _, err := p.Execute(ctx, WithInput(counted{Count: want})); err != nil {
+			t.Fatal(err)
+		}
+		if seen[0] != any(want) {
+			t.Errorf("count = %T(%v), want int64(%d)", seen[0], seen[0], want)
+		}
+	})
+
+	t.Run("reflection API", func(t *testing.T) {
+		seen = nil
+		act := r.ResolveAction("/executable-prompt/looseInput")
+		if act == nil {
+			t.Fatal("prompt action not registered")
+		}
+		if _, err := act.RunJSON(ctx, json.RawMessage(`{"count":1230000000,"name":"a"}`), nil); err != nil {
+			t.Fatal(err)
+		}
+		if seen[0] != any(want) {
+			t.Errorf("count = %T(%v), want int64(%d)", seen[0], seen[0], want)
+		}
+	})
+
+	t.Run("default input from WithInputType", func(t *testing.T) {
+		seen = nil
+		if _, err := p.Execute(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if seen[0] != any(int64(7)) {
+			t.Errorf("count = %T(%v), want int64(7)", seen[0], seen[0])
+		}
+	})
+}
+
 // TestUntypedContentFnStillCompiles pins the source compatibility of the
 // generic retrofit: functions written against the old untyped signature still
 // satisfy the options, with In inferred as any.
@@ -767,7 +828,7 @@ func TestContentFnErrorPropagates(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error, got nil")
 	}
-	if !strings.Contains(err.Error(), "cannot convert prompt input") {
+	if !strings.Contains(err.Error(), "content function input") || !strings.Contains(err.Error(), "cannot convert") {
 		t.Errorf("err = %v, want it to explain the input conversion failure", err)
 	}
 }

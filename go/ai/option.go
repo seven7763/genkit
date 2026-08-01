@@ -18,12 +18,12 @@ package ai
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 
 	"github.com/firebase/genkit/go/core"
+	"github.com/firebase/genkit/go/internal/base"
 )
 
 // PromptFn is a function that generates a prompt from a prompt's input.
@@ -54,49 +54,24 @@ type PartsFn = func(context.Context, any) ([]*Part, error)
 // every invocation path.
 type DocsFn = func(context.Context, any) ([]*Document, error)
 
-// coerceInput converts a prompt's raw input value into the concrete type a
-// user-supplied content function expects.
+// coerceFn adapts a typed content function to the untyped signature the option
+// structs store, converting the raw input to In on each call. Every
+// content-function option funnels through this so the conversion contract has
+// exactly one implementation.
 //
 // The raw value's Go type depends on how the prompt was invoked: an in-process
 // call with [WithInput] passes the value through as-is, while the reflection
 // API (Dev UI, flows over HTTP) and the default input recorded by
-// [WithInputType] both arrive as map[string]any. Coercing here means content
-// functions see the same type regardless of the caller.
-//
-// A nil raw value yields the zero value of In, which is what [Generate] passes
-// since it has no prompt input at all.
-func coerceInput[In any](raw any) (In, error) {
-	var zero In
-	if raw == nil {
-		return zero, nil
-	}
-	// Covers both an exact type match and In being an interface type such as
-	// any, in which case the value is handed over untouched.
-	if in, ok := raw.(In); ok {
-		return in, nil
-	}
-
-	data, err := json.Marshal(raw)
-	if err != nil {
-		return zero, fmt.Errorf("cannot convert prompt input of type %T for content function: %w", raw, err)
-	}
-	var in In
-	if err := json.Unmarshal(data, &in); err != nil {
-		return zero, fmt.Errorf("cannot convert prompt input of type %T to %T for content function: %w", raw, zero, err)
-	}
-	return in, nil
-}
-
-// coerceFn adapts a typed content function to the untyped signature the
-// option structs store, coercing the raw input to In on each call. Every
-// content-function option funnels through this so the coercion contract has
-// exactly one implementation.
+// [WithInputType] both arrive as map[string]any. Converting here means content
+// functions see the same type regardless of the caller. A nil raw value yields
+// the zero value of In, which is what [Generate] passes since it has no prompt
+// input at all.
 func coerceFn[In, Out any](fn func(context.Context, In) (Out, error)) func(context.Context, any) (Out, error) {
 	return func(ctx context.Context, raw any) (Out, error) {
-		in, err := coerceInput[In](raw)
+		in, err := base.ConvertToExact[In](raw)
 		if err != nil {
 			var zero Out
-			return zero, err
+			return zero, fmt.Errorf("content function input: %w", err)
 		}
 		return fn(ctx, in)
 	}
@@ -455,21 +430,12 @@ func (o *inputOptions) applyTool(tOpts *toolOptions) error {
 // The inputted value may serve as the default input if no input is given at generation time depending on the action.
 // Only supports structs and map[string]any.
 func WithInputType(input any) InputOption {
-	var defaultInput map[string]any
-
-	switch v := input.(type) {
-	case map[string]any:
-		defaultInput = v
-	default:
-		data, err := json.Marshal(input)
-		if err != nil {
-			panic(fmt.Errorf("failed to marshal default input (WithInputType): %w", err))
-		}
-
-		err = json.Unmarshal(data, &defaultInput)
-		if err != nil {
-			panic(fmt.Errorf("type %T is not supported, only structs and map[string]any are supported (WithInputType)", input))
-		}
+	// Converting rather than marshaling by hand keeps the default input's Go
+	// types aligned with the schema, so a numeric field defaults to the same
+	// type it has when the caller supplies input over the wire.
+	defaultInput, err := base.ConvertToExact[map[string]any](input)
+	if err != nil {
+		panic(fmt.Errorf("type %T is not supported, only structs and map[string]any are supported (WithInputType)", input))
 	}
 
 	return &inputOptions{
