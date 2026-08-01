@@ -360,8 +360,11 @@ Model and Configuration:
 Prompting:
 
   - [ai.WithPrompt]: Set the user prompt (supports format strings)
+  - [ai.WithPromptParts]: Set multi-part user content, such as text plus media
   - [ai.WithSystem]: Set system instructions
-  - [ai.WithMessages]: Provide conversation history
+  - [ai.WithSystemParts]: Set multi-part system content
+  - [ai.WithMessages]: Provide conversation history, used verbatim
+  - [ai.WithMessagesTemplate]: Provide the conversation as a multi-turn template
 
 Tools and Output:
 

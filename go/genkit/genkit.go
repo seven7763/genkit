@@ -846,6 +846,13 @@ func LookupMiddleware(g *Genkit, name string) *ai.MiddlewareDesc {
 //   - [ai.WithMessagesTemplate]: Provide the conversation as a multi-turn template
 //   - [ai.WithMessagesFn]: Provide a function that generates conversation history
 //
+// Setting any of the three makes the prompt responsible for the conversation
+// passed to [ai.Prompt.Execute]: it is no longer spliced in automatically, and
+// the prompt places it with {{history}} in the template or
+// [ai.HistoryFromContext] in the function. A prompt that sets none of them has
+// the caller's conversation used directly, between the system message and the
+// user prompt.
+//
 // Context Documents:
 //   - [ai.WithDocs]: Attach a fixed set of context documents
 //   - [ai.WithDocsFn]: Select context documents from the input, e.g. via a retriever
