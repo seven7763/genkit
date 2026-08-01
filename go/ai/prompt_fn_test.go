@@ -444,6 +444,28 @@ func TestHistoryPlacementByMessagesForm(t *testing.T) {
 	})
 }
 
+// TestMessagesTemplateRendersInput covers the case the .prompt loader and the
+// menu sample rely on: a multi-turn template whose turns are built from the
+// prompt's input, which is the whole reason the conversation slot is compiled.
+func TestMessagesTemplateRendersInput(t *testing.T) {
+	type item struct {
+		Title string `json:"title"`
+	}
+	type menuInput struct {
+		MenuData []item `json:"menuData"`
+	}
+
+	_, p, get := capturePrompt(t, "menuPreamble",
+		WithInputType(menuInput{}),
+		WithMessagesTemplate(`{{role "user"}}What's on the menu?
+{{role "model"}}Today:{{#each menuData}} {{this.title}}{{/each}}`),
+	)
+	if _, err := p.Execute(context.Background(), WithInput(menuInput{MenuData: []item{{Title: "Soup"}, {Title: "Pie"}}})); err != nil {
+		t.Fatal(err)
+	}
+	assertMessages(t, (*get)(), "user:What's on the menu?", "model:Today: Soup Pie")
+}
+
 // TestMessagesTemplateKeepsNonTextHistory covers the fidelity of the history
 // round trip: dotprompt decides where the messages go, but the originals are
 // restored, so kinds it cannot represent survive.
