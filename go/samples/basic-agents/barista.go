@@ -98,9 +98,7 @@ func defineBaristaAgent(g *genkit.Genkit) *aix.Agent[BaristaOrder] {
 			// behind. Its result is used verbatim, so a drink name with a
 			// brace in it never has to be escaped. A template could reach the
 			// same values as {{@state.drinks}}; a function is what lets the
-			// wording branch on them. A prompt shared by agents with different
-			// state types, which cannot name BaristaOrder, would read the same
-			// values through aix.StateFromContext instead.
+			// wording branch on them, at the cost of naming the state type.
 			ai.WithSystemFn(func(ctx context.Context, _ any) (string, error) {
 				sess := aix.SessionFromContext[BaristaOrder](ctx)
 				if sess == nil {

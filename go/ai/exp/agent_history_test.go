@@ -300,8 +300,9 @@ func TestPromptAgent_HistoryTagStrippedBeforeModel(t *testing.T) {
 }
 
 // TestPromptAgent_StateReachesContentFunction covers the other half of what a
-// content function can read during an agent turn: the session's custom state,
-// which is how a prompt adapts to what earlier turns established.
+// content function can read during an agent turn: the live session, and through
+// it the custom state, which is how a prompt adapts to what earlier turns
+// established.
 func TestPromptAgent_StateReachesContentFunction(t *testing.T) {
 	reg := newTestRegistry(t)
 	ai.ConfigureFormats(reg)
@@ -343,26 +344,24 @@ func TestPromptAgent_StateReachesContentFunction(t *testing.T) {
 		)}, nil
 	})
 
-	var seenOK []bool
+	var renders int
 	af := DefineAgent[testState](reg, "stateFnAgent", InlinePrompt{
 		ai.WithModelName("test/statefn"),
 		ai.WithTools(bump),
 		ai.WithSystemFn(func(ctx context.Context, _ any) (string, error) {
-			state, ok, err := StateFromContext[testState](ctx)
-			if err != nil {
-				return "", err
+			renders++
+			sess := SessionFromContext[testState](ctx)
+			if sess == nil {
+				return "", fmt.Errorf("no session on the render context")
 			}
-			seenOK = append(seenOK, ok)
-			return fmt.Sprintf("counter=%d", state.Counter), nil
+			return fmt.Sprintf("counter=%d", sess.Custom().Counter), nil
 		}),
 	})
 
 	runTurns(t, af, "q1", "q2")
 
-	for i, ok := range seenOK {
-		if !ok {
-			t.Errorf("render %d: StateFromContext reported no state", i)
-		}
+	if renders != 2 {
+		t.Errorf("system function ran %d times, want one render per turn", renders)
 	}
 	// One render per turn, so turn 2 is told what turn 1's tool wrote. The
 	// system message is rendered once and reused across the tool loop, so it

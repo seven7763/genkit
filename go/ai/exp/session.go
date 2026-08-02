@@ -511,32 +511,6 @@ func SessionFromContext[State any](ctx context.Context) *Session[State] {
 	return session
 }
 
-// StateFromContext returns the session's custom state, decoded into T.
-//
-// This is the same state that prompt templates reach as {{@state}}, made
-// available to a prompt's content functions such as [ai.WithSystemFn]. It
-// reports false when there is no state to read, which is the case for any
-// prompt rendered outside a session.
-//
-// Use it where the agent's own State type is not in reach: the state is
-// published as JSON, so T only has to describe the shape the session stores.
-// An agent whose State is a struct the caller can name is better served by
-// [SessionFromContext], which hands back the concrete value with no round trip.
-func StateFromContext[T any](ctx context.Context) (T, bool, error) {
-	var zero T
-
-	state := base.PromptStateFromContext(ctx)
-	if state == nil {
-		return zero, false, nil
-	}
-
-	out, err := base.ConvertToExact[T](state)
-	if err != nil {
-		return zero, true, fmt.Errorf("exp.StateFromContext: cannot decode session state of type %T into %T: %w", state, zero, err)
-	}
-	return out, true, nil
-}
-
 // ArtifactStore is the State-agnostic view of a session's artifact collection.
 // Every [Session] satisfies it regardless of its State type, since artifact
 // operations do not touch custom state. Middleware and tools that work with
